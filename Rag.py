@@ -1,4 +1,4 @@
-
+import uuid
 from pathlib import Path
 from typing import List
 from collections import defaultdict
@@ -7,6 +7,7 @@ import os
 import certifi
 import re
 import math
+
 
 load_dotenv()
 
@@ -113,7 +114,15 @@ def read_file_text(file_path: str) -> str:
 # 5. ADD DOCUMENT TO RAG
 # ==================================================
 
-def add_document_to_rag(file_path: str, thread_id: str):
+def add_document_to_rag(
+    file_path: str,
+    thread_id: str,
+    document_id: str | None = None
+):
+
+    # Generate a unique ID if one was not supplied.
+    if document_id is None:
+        document_id = f"doc_{uuid.uuid4().hex}"
 
     text = read_file_text(file_path)
 
@@ -133,6 +142,7 @@ def add_document_to_rag(file_path: str, thread_id: str):
             page_content=chunk,
             metadata={
                 "thread_id": thread_id,
+                "document_id": document_id,
                 "source": Path(file_path).name,
                 "chunk_id": i + 1
             }
@@ -144,6 +154,7 @@ def add_document_to_rag(file_path: str, thread_id: str):
     vectorstore.add_documents(docs)
 
     return {
+        "document_id": document_id,
         "filename": Path(file_path).name,
         "chunks": len(docs)
     }
@@ -205,9 +216,6 @@ def print_score_statistics(title, scores):
     print(f"Std Dev : {std_dev:.6f}")
 
 
-
-import math
-
 def calculate_retrieval_rating(final_results):
 
     print("\n" + "=" * 75)
@@ -264,7 +272,6 @@ def calculate_retrieval_rating(final_results):
     print("\n" + "=" * 75)
 
     return rating
-
 
 
 # ==================================================
@@ -340,6 +347,7 @@ def reciprocal_rank_fusion(
         for rank, doc in enumerate(result_list, start=1):
 
             key = (
+                doc.metadata.get("document_id", ""),
                 doc.metadata.get("source", ""),
                 doc.page_content
             )
@@ -433,10 +441,10 @@ def assign_chunk_numbers(documents):
             doc.metadata["chunk_id"] = source_counters[source]
 
         key = (
+            doc.metadata.get("document_id", ""),
             source,
             doc.page_content
         )
-
         chunk_number_map.setdefault(
             key,
             doc.metadata["chunk_id"]
@@ -450,6 +458,7 @@ def apply_chunk_numbers(documents, chunk_number_map):
     for doc in documents:
 
         key = (
+            doc.metadata.get("document_id", ""),
             doc.metadata.get("source", ""),
             doc.page_content
         )
@@ -568,7 +577,8 @@ def retrieve_from_rag(
     query: str,
     thread_id: str,
     k: int = 15,
-    candidate_k: int = 70
+    candidate_k: int = 70,
+    document_ids: list[str] | None = None
 ) -> str:
 
     print("\n" + "#" * 75)
@@ -579,12 +589,34 @@ def retrieve_from_rag(
     print(f"Thread ID: {thread_id}")
     print(f"Final K: {k}")
 
+    print(
+        f"Document IDs: "
+        f"{document_ids if document_ids is not None else 'All documents'}"
+    )
+
+    where_filter = {
+        "thread_id": thread_id
+    }
+
+    if document_ids is not None:
+
+        if not document_ids:
+            print("\nNo document IDs provided.")
+            return "no relevant uploaded document content found"
+
+        where_filter = {
+            "$and": [
+                {"thread_id": thread_id},
+                {"document_id": {"$in": document_ids}}
+            ]
+        }
+
     # --------------------------------------------------
     # STEP 1: GET DOCUMENTS FOR THIS THREAD
     # --------------------------------------------------
 
     stored_data = vectorstore.get(
-        where={"thread_id": thread_id},
+        where=where_filter,
         include=["documents", "metadatas"]
     )
 
@@ -625,9 +657,8 @@ def retrieve_from_rag(
     ann_raw_results = vectorstore.similarity_search_with_score(
         query=query,
         k=candidate_count,
-        filter={"thread_id": thread_id}
+        filter=where_filter
     )
-
     # Chroma cosine distance = 1 - cosine similarity
 
     ann_results = [
@@ -715,6 +746,7 @@ def retrieve_from_rag(
     if not final_results:
         print("\nNo relevant chunks found.")
         return "no relevant uploaded document content found"
+
     # Calculate overall retrieval rating
     calculate_retrieval_rating(final_results)
 
@@ -745,10 +777,11 @@ def retrieve_from_rag(
 
     results = []
 
-    for i, (doc, score) in enumerate(
-        final_results,
-        start=1
-    ):
+    for doc, score in final_results:
+        document_id = doc.metadata.get(
+            "document_id",
+            "Unknown"
+        )
 
         source = doc.metadata.get(
             "source",
@@ -761,7 +794,7 @@ def retrieve_from_rag(
         )
 
         results.append(
-            f"[Source: {source} | Chunk: {chunk_id}]\n"
+            f"[Document ID: {document_id} | Source: {source} | Chunk: {chunk_id}]\n"
             f"{doc.page_content}"
         )
 

@@ -27,15 +27,14 @@
         display: flex;
         flex-direction: column;
         padding: 12px;
+        flex-shrink: 0;
       }
-
       .brand {
         font-size: 18px;
         font-weight: 700;
         padding: 12px;
         margin-bottom: 10px;
       }
-
       .new-chat {
         border: 1px solid #3f3f3f;
         background: transparent;
@@ -47,24 +46,21 @@
         font-size: 14px;
         margin-bottom: 16px;
       }
-
-      .new-chat:hover {
+      .new-chat:hover,
+      .history-item:hover {
         background: #2a2a2a;
       }
-
       .history-title {
         color: #999;
         font-size: 13px;
         margin: 10px 0;
         padding-left: 4px;
       }
-
       #conversationList {
         overflow-y: auto;
         flex: 1;
         padding-right: 4px;
       }
-
       .history-item {
         padding: 10px;
         border-radius: 8px;
@@ -76,14 +72,9 @@
         overflow: hidden;
         text-overflow: ellipsis;
       }
-
-      .history-item:hover {
-        background: #2a2a2a;
-      }
-
       .history-item.active {
         background: #303030;
-        color: #ffffff;
+        color: #fff;
       }
 
       .main {
@@ -91,11 +82,11 @@
         display: flex;
         flex-direction: column;
         height: 100vh;
+        min-width: 0;
         background: #212121;
       }
-
       .topbar {
-        height: 56px;
+        min-height: 56px;
         border-bottom: 1px solid #2f2f2f;
         display: flex;
         align-items: center;
@@ -103,12 +94,44 @@
         padding: 0 24px;
         font-size: 16px;
         font-weight: 600;
+        gap: 12px;
       }
-
+      .topbar-right,
+      .workflow-controls {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 10px;
+      }
       .status {
         font-size: 13px;
         color: #aaa;
         font-weight: 400;
+      }
+      .workflow-btn {
+        border: none;
+        border-radius: 8px;
+        padding: 7px 13px;
+        color: white;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .workflow-btn:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+      .pause-btn {
+        background: #d97706;
+      }
+      .pause-btn:hover:not(:disabled) {
+        background: #b45309;
+      }
+      .resume-btn {
+        background: #10a37f;
+      }
+      .resume-btn:hover:not(:disabled) {
+        background: #0d8b6c;
       }
 
       .chat-container {
@@ -116,24 +139,20 @@
         overflow-y: auto;
         padding: 30px 20px 150px;
       }
-
       .welcome {
         max-width: 760px;
         margin: 110px auto 0;
         text-align: center;
       }
-
       .welcome h1 {
         font-size: 34px;
         margin-bottom: 10px;
         font-weight: 650;
       }
-
       .welcome p {
         color: #aaa;
         font-size: 16px;
       }
-
       .cards {
         display: grid;
         grid-template-columns: repeat(2, 1fr);
@@ -141,7 +160,6 @@
         max-width: 760px;
         margin: 30px auto;
       }
-
       .card {
         border: 1px solid #3a3a3a;
         border-radius: 14px;
@@ -150,7 +168,6 @@
         cursor: pointer;
         text-align: left;
       }
-
       .card:hover {
         background: #2a2a2a;
       }
@@ -162,19 +179,15 @@
         gap: 12px;
         line-height: 1.65;
       }
-
       .message.user {
         justify-content: flex-end;
       }
-
       .message.assistant {
         justify-content: flex-start;
       }
-
       .message.user .avatar {
         order: 2;
       }
-
       .message.user .message-content {
         order: 1;
         background: #303030;
@@ -183,13 +196,13 @@
         padding: 12px 16px;
         max-width: 70%;
       }
-
       .message.assistant .message-content {
         background: transparent;
         padding: 0;
-        max-width: 75%;
+        max-width: 100%;
+        width: 100%;
+        min-width: 0;
       }
-
       .avatar {
         width: 34px;
         height: 34px;
@@ -201,20 +214,128 @@
         font-size: 13px;
         font-weight: bold;
       }
-
       .user-avatar {
         background: #5a4fcf;
       }
-
       .bot-avatar {
         background: #10a37f;
       }
-
       .message-content {
         color: #ececec;
-        font-size: 16px;
+        font-size: 15px;
         white-space: pre-wrap;
         overflow-wrap: anywhere;
+      }
+
+      /* Retrieval details dropdown */
+
+      .retrieval-details {
+        margin-top: 20px;
+        border: 1px solid #3b3b3b;
+        background: #252525;
+        border-radius: 10px;
+        padding: 12px 16px;
+      }
+      .retrieval-details summary {
+        cursor: pointer;
+        color: #65b8ff;
+        font-size: 14px;
+        font-weight: 600;
+        user-select: none;
+        list-style: none;
+      }
+      .retrieval-details summary::-webkit-details-marker {
+        display: none;
+      }
+      .retrieval-details[open] summary {
+        margin-bottom: 12px;
+      }
+      .retrieval-query {
+        color: #aaa;
+        font-size: 12px;
+        margin-bottom: 6px;
+        overflow-wrap: anywhere;
+      }
+      .retrieval-paper {
+        margin-top: 16px;
+        padding-top: 12px;
+        border-top: 1px solid #3b3b3b;
+      }
+      .retrieval-paper:first-of-type {
+        border-top: none;
+        padding-top: 0;
+      }
+      .retrieval-paper-title {
+        color: #f1f1f1;
+        font-size: 13px;
+        font-weight: 650;
+        margin-bottom: 6px;
+      }
+      .retrieval-paper-meta {
+        color: #aaa;
+        font-size: 11px;
+        line-height: 1.6;
+        margin-bottom: 4px;
+        overflow-wrap: anywhere;
+      }
+      .retrieval-paper-meta a {
+        color: #65b8ff;
+        text-decoration: none;
+      }
+      .retrieval-paper-meta a:hover {
+        text-decoration: underline;
+      }
+      .retrieval-chunk {
+        margin-top: 10px;
+        padding: 10px;
+        background: #1f2429;
+        border-left: 2px solid #526d83;
+        border-radius: 0 7px 7px 0;
+      }
+      .retrieval-chunk-heading {
+        color: #dce8f2;
+        font-size: 11px;
+        font-weight: 650;
+        margin-bottom: 6px;
+      }
+      .retrieval-chunk-content {
+        color: #bdbdbd;
+        font-size: 12px;
+        line-height: 1.6;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+
+      .report-download {
+        max-width: 820px;
+        margin: -14px auto 28px;
+        padding-left: 46px;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .report-format {
+        background: #262626;
+        color: #ececec;
+        border: 1px solid #444;
+        border-radius: 8px;
+        padding: 8px;
+        outline: none;
+      }
+      .download-report-btn {
+        background: #10a37f;
+        color: white;
+        border: none;
+        border-radius: 8px;
+        padding: 9px 14px;
+        cursor: pointer;
+      }
+      .download-report-btn:hover {
+        background: #0d8b6c;
+      }
+      .download-report-btn:disabled {
+        background: #555;
+        cursor: not-allowed;
       }
 
       .tool-progress {
@@ -223,7 +344,6 @@
         display: flex;
         justify-content: flex-start;
       }
-
       .tool-progress-box {
         display: inline-flex;
         align-items: center;
@@ -235,7 +355,6 @@
         border-radius: 12px;
         font-size: 13px;
       }
-
       .tool-spinner {
         width: 13px;
         height: 13px;
@@ -244,7 +363,6 @@
         border-radius: 50%;
         animation: spin 0.8s linear infinite;
       }
-
       .tool-check {
         color: #10a37f;
         font-weight: bold;
@@ -254,7 +372,6 @@
         from {
           transform: rotate(0deg);
         }
-
         to {
           transform: rotate(360deg);
         }
@@ -268,7 +385,6 @@
         background: linear-gradient(to top, #212121 82%, transparent);
         padding: 24px 20px;
       }
-
       .input-wrapper {
         max-width: 820px;
         margin: 0 auto;
@@ -280,8 +396,8 @@
         padding: 12px;
         box-shadow: 0 0 18px rgba(0, 0, 0, 0.25);
       }
-
-      .attach-btn {
+      .attach-btn,
+      .mic-btn {
         width: 40px;
         height: 40px;
         border-radius: 12px;
@@ -290,18 +406,23 @@
         color: #cfcfcf;
         cursor: pointer;
         font-size: 20px;
-        margin-right: 6px;
         display: flex;
         align-items: center;
         justify-content: center;
         flex-shrink: 0;
       }
-
-      .attach-btn:hover {
-        background: #3a3a3a;
-        color: #ffffff;
+      .attach-btn {
+        margin-right: 6px;
       }
-
+      .mic-btn {
+        margin-left: 8px;
+        font-size: 18px;
+      }
+      .attach-btn:hover,
+      .mic-btn:hover {
+        background: #3a3a3a;
+        color: #fff;
+      }
       textarea {
         flex: 1;
         background: transparent;
@@ -315,11 +436,9 @@
         line-height: 1.5;
         padding: 7px;
       }
-
       textarea::placeholder {
         color: #aaa;
       }
-
       .model-select {
         height: 40px;
         max-width: 135px;
@@ -334,57 +453,26 @@
         cursor: pointer;
         flex-shrink: 0;
       }
-
-      .model-select:hover {
-        background: #333333;
-      }
-
       .model-select option {
         background: #262626;
         color: #ececec;
       }
-
-      .mic-btn {
-        width: 40px;
-        height: 40px;
-        border-radius: 12px;
-        border: none;
-        background: transparent;
-        color: #cfcfcf;
-        cursor: pointer;
-        font-size: 18px;
-        margin-left: 8px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        flex-shrink: 0;
-      }
-
-      .mic-btn:hover {
-        background: #3a3a3a;
-        color: #ffffff;
-      }
-
       .mic-btn.recording {
         background: #ef4444;
-        color: #ffffff;
+        color: #fff;
         animation: pulseMic 1.2s infinite;
       }
-
       @keyframes pulseMic {
         0% {
           box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.5);
         }
-
         70% {
           box-shadow: 0 0 0 8px rgba(239, 68, 68, 0);
         }
-
         100% {
           box-shadow: 0 0 0 0 rgba(239, 68, 68, 0);
         }
       }
-
       .send-btn {
         width: 40px;
         height: 40px;
@@ -397,17 +485,14 @@
         margin-left: 8px;
         flex-shrink: 0;
       }
-
       .send-btn:hover {
-        background: #ffffff;
+        background: #fff;
       }
-
       .send-btn:disabled {
         background: #555;
         color: #999;
         cursor: not-allowed;
       }
-
       .notice {
         color: #aaa;
         font-size: 12px;
@@ -420,31 +505,49 @@
         .sidebar {
           display: none;
         }
-
         .input-area {
           left: 0;
         }
-
         .cards {
           grid-template-columns: 1fr;
         }
-
         .message.user .message-content,
         .message.assistant .message-content {
-          max-width: 82%;
+          max-width: 85%;
         }
-
         .model-select {
           max-width: 95px;
           font-size: 11px;
           padding: 0 6px;
         }
-
         .mic-btn {
           width: 36px;
           height: 36px;
           font-size: 16px;
           margin-left: 6px;
+        }
+        .report-download {
+          padding-left: 46px;
+        }
+        .topbar {
+          padding: 0 12px;
+          font-size: 14px;
+        }
+        .topbar-right {
+          gap: 6px;
+        }
+        .status {
+          font-size: 11px;
+        }
+        .workflow-btn {
+          padding: 6px 9px;
+          font-size: 11px;
+        }
+      }
+
+      @media (max-width: 430px) {
+        .model-select {
+          max-width: 78px;
         }
       }
     </style>
@@ -453,9 +556,7 @@
   <body>
     <aside class="sidebar">
       <div class="brand">BappyGPT</div>
-
       <button class="new-chat" onclick="newChat()">+ New chat</button>
-
       <div class="history-title">Recent Chats</div>
       <div id="conversationList"></div>
     </aside>
@@ -463,15 +564,35 @@
     <main class="main">
       <div class="topbar">
         <div>Agentic AI Chatbot</div>
-        <div class="status" id="status">Ready</div>
+        <div class="topbar-right">
+          <div class="workflow-controls">
+            <button
+              class="workflow-btn pause-btn"
+              id="pauseBtn"
+              onclick="pauseWorkflow()"
+              style="display: none"
+            >
+              ⏸ Pause
+            </button>
+            <button
+              class="workflow-btn resume-btn"
+              id="resumeBtn"
+              onclick="resumeWorkflow()"
+              style="display: none"
+            >
+              ▶ Resume
+            </button>
+          </div>
+          <div class="status" id="status">Ready</div>
+        </div>
       </div>
 
       <div class="chat-container" id="chatContainer">
         <div class="welcome" id="welcome">
           <h1>How can I help you today?</h1>
           <p>
-            Ask questions, upload documents, use tools, search the web, and chat
-            with memory.
+            Ask questions, upload documents, search the web, and chat with
+            memory.
           </p>
         </div>
 
@@ -482,21 +603,20 @@
           >
             Search latest web info
           </div>
-
           <div
             class="card"
             onclick="usePrompt('Summarize the document I uploaded.')"
           >
             Summarize uploaded document
           </div>
-
           <div
             class="card"
-            onclick="usePrompt('Remember that my channel name is dswithbappy.')"
+            onclick="
+              usePrompt('Find recent papers on retrieval-augmented generation')
+            "
           >
-            Save something to memory
+            Find academic papers
           </div>
-
           <div class="card" onclick="usePrompt('Calculate 125 * 48 / 6')">
             Use calculator tool
           </div>
@@ -512,7 +632,6 @@
             accept=".pdf,.docx,.txt,.md,.py,.csv"
             onchange="uploadFile()"
           />
-
           <button
             class="attach-btn"
             onclick="openFilePicker()"
@@ -520,7 +639,6 @@
           >
             📎
           </button>
-
           <textarea
             id="messageInput"
             placeholder="Ask anything..."
@@ -528,21 +646,14 @@
             oninput="autoResize(this)"
             onkeydown="handleKeyDown(event)"
           ></textarea>
-
           <select id="modelSelect" class="model-select" title="Select model">
             <option value="nvidia/nemotron-3.5-super-vl:free" selected>
-              nvidia/nemotron-3.5-super-vl:free
+              nemotron-3.5-super-vl
             </option>
-            <option value="google/gemma-4-26b-a4b-it:free">
-              google/gemma-4-26b-a4b-it:free
+            <option value="nvidia/nemotron-3.5-lightning:free">
+              nemotron-3.5-lightning
             </option>
-
-            <option value="inclusionai/ling-3.2-flash:free">
-              inclusionai/ling-3.2-flash:free
-            </option>
-            <option value="openrouter/free">openrouter/free</option>
           </select>
-
           <button
             class="mic-btn"
             id="micBtn"
@@ -551,12 +662,10 @@
           >
             🎙️
           </button>
-
           <button class="send-btn" id="sendBtn" onclick="sendMessage()">
             ➜
           </button>
         </div>
-
         <div class="notice" id="noticeText">
           BappyGPT can make mistakes. Check important info.
         </div>
@@ -572,29 +681,61 @@
       const modelSelect = document.getElementById("modelSelect");
       const noticeText = document.getElementById("noticeText");
       const micBtn = document.getElementById("micBtn");
+      const pauseBtn = document.getElementById("pauseBtn");
+      const resumeBtn = document.getElementById("resumeBtn");
 
       let threadId = localStorage.getItem("thread_id");
-
       if (!threadId) {
         threadId = crypto.randomUUID();
         localStorage.setItem("thread_id", threadId);
       }
 
+      let workflowRunning = false;
+      let workflowPaused = false;
+      let workflowPauseRequested = false;
+      let awaitingPaperSelection = false;
+
+      // =====================================================
+      // WORKFLOW CONTROLS
+      // =====================================================
+
+      function updateWorkflowControls() {
+        if (workflowRunning && !workflowPaused) {
+          pauseBtn.style.display = "inline-block";
+          resumeBtn.style.display = "none";
+          pauseBtn.disabled = workflowPauseRequested;
+        } else if (workflowPaused) {
+          pauseBtn.style.display = "none";
+          resumeBtn.style.display = "inline-block";
+          resumeBtn.disabled = false;
+        } else {
+          pauseBtn.style.display = "none";
+          resumeBtn.style.display = "none";
+        }
+        sendBtn.disabled = workflowRunning || workflowPaused;
+        if (awaitingPaperSelection) {
+          messageInput.placeholder =
+            "Type your paper selection or a question...";
+          sendBtn.disabled = false;
+        } else {
+          messageInput.placeholder = "Ask anything...";
+        }
+      }
+
+      // =====================================================
+      // MODEL
+      // =====================================================
+
       const savedModel = localStorage.getItem("selected_model");
+      if (savedModel) modelSelect.value = savedModel;
+      modelSelect.addEventListener("change", () => {
+        localStorage.setItem("selected_model", modelSelect.value);
+        noticeText.textContent = `Selected model: ${modelSelect.value}`;
+      });
 
-      if (savedModel && modelSelect) {
-        modelSelect.value = savedModel;
-      }
-
-      if (modelSelect) {
-        modelSelect.addEventListener("change", () => {
-          localStorage.setItem("selected_model", modelSelect.value);
-
-          if (noticeText) {
-            noticeText.textContent = `Selected model: ${modelSelect.value}`;
-          }
-        });
-      }
+      // =====================================================
+      // SPEECH
+      // =====================================================
 
       let recognition = null;
       let isDictating = false;
@@ -602,66 +743,43 @@
       function setupSpeechRecognition() {
         const SpeechRecognition =
           window.SpeechRecognition || window.webkitSpeechRecognition;
-
-        if (!SpeechRecognition) {
-          return null;
-        }
+        if (!SpeechRecognition) return null;
 
         const speechRecognition = new SpeechRecognition();
-
         speechRecognition.lang = "en-US";
         speechRecognition.continuous = true;
         speechRecognition.interimResults = true;
 
         speechRecognition.onstart = () => {
           isDictating = true;
-
-          if (micBtn) {
-            micBtn.classList.add("recording");
-            micBtn.textContent = "⏹️";
-          }
-
+          micBtn.classList.add("recording");
+          micBtn.textContent = "⏹️";
           statusText.textContent = "Listening...";
         };
 
         speechRecognition.onresult = (event) => {
           let finalTranscript = "";
           let interimTranscript = "";
-
           for (let i = event.resultIndex; i < event.results.length; i++) {
             const transcript = event.results[i][0].transcript;
-
-            if (event.results[i].isFinal) {
-              finalTranscript += transcript + " ";
-            } else {
-              interimTranscript += transcript;
-            }
+            if (event.results[i].isFinal) finalTranscript += transcript + " ";
+            else interimTranscript += transcript;
           }
-
           if (finalTranscript) {
             const currentText = messageInput.value.trim();
-
             messageInput.value = currentText
               ? currentText + " " + finalTranscript.trim()
               : finalTranscript.trim();
-
             autoResize(messageInput);
           }
-
-          if (interimTranscript && noticeText) {
+          if (interimTranscript)
             noticeText.textContent = "Listening: " + interimTranscript;
-          }
         };
 
         speechRecognition.onerror = (event) => {
           console.error("Speech recognition error:", event.error);
-
-          if (event.error === "not-allowed") {
-            alert(
-              "Microphone permission denied. Please allow microphone access.",
-            );
-          }
-
+          if (event.error === "not-allowed")
+            alert("Microphone permission denied.");
           stopDictation();
         };
 
@@ -679,22 +797,13 @@
       }
 
       function toggleDictation() {
+        if (!recognition) recognition = setupSpeechRecognition();
         if (!recognition) {
-          recognition = setupSpeechRecognition();
-        }
-
-        if (!recognition) {
-          alert(
-            "Speech recognition is not supported in this browser. Please use Chrome or Edge.",
-          );
+          alert("Speech recognition is not supported in this browser.");
           return;
         }
-
-        if (isDictating) {
-          stopDictation();
-        } else {
-          startDictation();
-        }
+        if (isDictating) stopDictation();
+        else startDictation();
       }
 
       function startDictation() {
@@ -707,7 +816,6 @@
 
       function stopDictation() {
         isDictating = false;
-
         if (recognition) {
           try {
             recognition.stop();
@@ -715,21 +823,17 @@
             console.error("Could not stop dictation:", error);
           }
         }
-
-        if (micBtn) {
-          micBtn.classList.remove("recording");
-          micBtn.textContent = "🎙️";
-        }
-
+        micBtn.classList.remove("recording");
+        micBtn.textContent = "🎙️";
         statusText.textContent = "Ready";
-
-        if (noticeText) {
-          noticeText.textContent =
-            "BappyGPT can make mistakes. Check important info.";
-        }
-
+        noticeText.textContent =
+          "BappyGPT can make mistakes. Check important info.";
         messageInput.focus();
       }
+
+      // =====================================================
+      // INPUT HELPERS
+      // =====================================================
 
       function autoResize(textarea) {
         textarea.style.height = "auto";
@@ -739,7 +843,6 @@
       function hideWelcome() {
         const welcome = document.getElementById("welcome");
         const cards = document.getElementById("cards");
-
         if (welcome) welcome.style.display = "none";
         if (cards) cards.style.display = "none";
       }
@@ -752,13 +855,196 @@
       }
 
       function usePrompt(text) {
+        if (workflowRunning || workflowPaused || awaitingPaperSelection) return;
         messageInput.value = text;
         autoResize(messageInput);
         messageInput.focus();
       }
 
       function openFilePicker() {
+        if (workflowRunning || workflowPaused || awaitingPaperSelection) return;
         document.getElementById("fileInput").click();
+      }
+
+      // =====================================================
+      // RETRIEVAL DETAILS RENDERER
+      // =====================================================
+
+      function createElement(tag, className, text) {
+        const element = document.createElement(tag);
+        if (className) element.className = className;
+        if (text !== undefined && text !== null)
+          element.textContent = String(text);
+        return element;
+      }
+
+      function renderRetrievalDetails(details) {
+        if (
+          !details ||
+          !Array.isArray(details.papers) ||
+          details.papers.length === 0
+        ) {
+          return null;
+        }
+
+        const totalChunks = details.papers.reduce(
+          (sum, p) => sum + (Array.isArray(p.chunks) ? p.chunks.length : 0),
+          0,
+        );
+        const paperCount = details.papers.length;
+
+        const detailsEl = document.createElement("details");
+        detailsEl.className = "retrieval-details";
+
+        const summary = document.createElement("summary");
+        summary.textContent = `▼ Show retrieval details (${totalChunks} chunk${totalChunks === 1 ? "" : "s"} from ${paperCount} paper${paperCount === 1 ? "" : "s"})`;
+        detailsEl.appendChild(summary);
+
+        if (details.query) {
+          const q = createElement(
+            "div",
+            "retrieval-query",
+            `Original query: ${details.query}`,
+          );
+          detailsEl.appendChild(q);
+        }
+        if (
+          details.retrieval_query &&
+          details.retrieval_query !== details.query
+        ) {
+          const eq = createElement(
+            "div",
+            "retrieval-query",
+            `Expanded query: ${details.retrieval_query}`,
+          );
+          detailsEl.appendChild(eq);
+        }
+        if (details.retrieval_mode) {
+          detailsEl.appendChild(
+            createElement(
+              "div",
+              "retrieval-query",
+              `Mode: ${details.retrieval_mode}`,
+            ),
+          );
+        }
+
+        details.papers.forEach((paper, idx) => {
+          if (!paper || typeof paper !== "object") return;
+
+          const paperDiv = createElement("div", "retrieval-paper");
+          paperDiv.appendChild(
+            createElement(
+              "div",
+              "retrieval-paper-title",
+              `${idx + 1}. ${paper.title || "Untitled"}`,
+            ),
+          );
+
+          const metaParts = [];
+          if (paper.year) metaParts.push(`Year: ${paper.year}`);
+          if (
+            paper.openalex_relevance !== undefined &&
+            paper.openalex_relevance !== null
+          ) {
+            const v = Number(paper.openalex_relevance);
+            if (Number.isFinite(v)) metaParts.push(`OpenAlex: ${v.toFixed(4)}`);
+          }
+          if (Array.isArray(paper.chunks)) {
+            metaParts.push(
+              `${paper.chunks.length} chunk${paper.chunks.length === 1 ? "" : "s"} retrieved`,
+            );
+          }
+
+          if (metaParts.length) {
+            paperDiv.appendChild(
+              createElement(
+                "div",
+                "retrieval-paper-meta",
+                metaParts.join(" · "),
+              ),
+            );
+          }
+
+          if (paper.source_url) {
+            const urlMeta = createElement("div", "retrieval-paper-meta");
+            urlMeta.appendChild(document.createTextNode("URL: "));
+            const a = document.createElement("a");
+            a.href = paper.source_url;
+            a.textContent = paper.source_url;
+            a.target = "_blank";
+            a.rel = "noopener noreferrer";
+            urlMeta.appendChild(a);
+            paperDiv.appendChild(urlMeta);
+          }
+
+          if (paper.doi) {
+            paperDiv.appendChild(
+              createElement("div", "retrieval-paper-meta", `DOI: ${paper.doi}`),
+            );
+          }
+
+          (paper.chunks || []).forEach((chunk, chunkIdx) => {
+            if (!chunk || typeof chunk !== "object") return;
+
+            const chunkDiv = createElement("div", "retrieval-chunk");
+
+            const scoreParts = [];
+            if (chunk.raw_score !== undefined && chunk.raw_score !== null) {
+              const v = Number(chunk.raw_score);
+              if (Number.isFinite(v)) scoreParts.push(`raw ${v.toFixed(4)}`);
+            }
+            if (
+              chunk.normalized_score !== undefined &&
+              chunk.normalized_score !== null
+            ) {
+              const v = Number(chunk.normalized_score);
+              if (Number.isFinite(v))
+                scoreParts.push(`normalized ${v.toFixed(4)}`);
+            }
+
+            const headingText =
+              `Chunk ${chunkIdx + 1}` +
+              (scoreParts.length ? " · " + scoreParts.join(" · ") : "");
+            chunkDiv.appendChild(
+              createElement("div", "retrieval-chunk-heading", headingText),
+            );
+
+            chunkDiv.appendChild(
+              createElement(
+                "div",
+                "retrieval-chunk-content",
+                chunk.content || "",
+              ),
+            );
+
+            paperDiv.appendChild(chunkDiv);
+          });
+
+          detailsEl.appendChild(paperDiv);
+        });
+
+        return detailsEl;
+      }
+
+      // =====================================================
+      // MESSAGE RENDERING
+      // =====================================================
+
+      function splitRetrievalMarker(content) {
+        if (typeof content !== "string")
+          return { text: content, details: null };
+        const markerRegex = /\n*<!--RETRIEVAL_JSON:([\s\S]*?)-->\s*$/;
+        const match = content.match(markerRegex);
+        if (!match) return { text: content, details: null };
+        const text = content.slice(0, match.index).trimEnd();
+        let details = null;
+        try {
+          details = JSON.parse(match[1]);
+        } catch (err) {
+          console.error("Failed to parse RETRIEVAL_JSON:", err);
+        }
+        return { text, details };
       }
 
       function addMessage(role, content = "") {
@@ -771,25 +1057,108 @@
         const avatar = document.createElement("div");
         avatar.className =
           role === "user" ? "avatar user-avatar" : "avatar bot-avatar";
-
         avatar.textContent = role === "user" ? "U" : "AI";
 
         const messageContent = document.createElement("div");
         messageContent.className = "message-content";
-        messageContent.textContent = content;
+
+        const { text, details } = splitRetrievalMarker(content);
+        messageContent.textContent = text;
+
+        if (details) {
+          const detailsEl = renderRetrievalDetails(details);
+          if (detailsEl) messageContent.appendChild(detailsEl);
+        }
 
         messageDiv.appendChild(avatar);
         messageDiv.appendChild(messageContent);
-
         chatContainer.appendChild(messageDiv);
         chatContainer.scrollTop = chatContainer.scrollHeight;
 
         return messageContent;
       }
 
+      // =====================================================
+      // REPORT DOWNLOAD
+      // =====================================================
+
+      async function downloadReport(button, formatSelect) {
+        const fileFormat = formatSelect.value;
+        button.disabled = true;
+        button.textContent = "Preparing...";
+        statusText.textContent = "Preparing report download...";
+
+        try {
+          const response = await fetch("/export-report", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              thread_id: threadId,
+              file_format: fileFormat,
+              model: modelSelect.value,
+            }),
+          });
+
+          if (!response.ok) {
+            let errorMessage = "Download failed.";
+            try {
+              const errorData = await response.json();
+              errorMessage = errorData.error || errorMessage;
+            } catch (error) {}
+            throw new Error(errorMessage);
+          }
+
+          const blob = await response.blob();
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement("a");
+          link.href = url;
+          link.download =
+            fileFormat === "md" ? "research_report.md" : "research_report.tex";
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          URL.revokeObjectURL(url);
+          statusText.textContent = "Download started";
+        } catch (error) {
+          console.error("Report download error:", error);
+          alert(error.message);
+          statusText.textContent = "Download failed";
+        } finally {
+          button.disabled = false;
+          button.textContent = "Download Report";
+        }
+      }
+
+      function addReportDownloadControls(botElement) {
+        if (botElement.parentElement.querySelector(".report-download")) return;
+
+        const downloadArea = createElement("div", "report-download");
+        const formatSelect = document.createElement("select");
+        formatSelect.className = "report-format";
+        formatSelect.innerHTML = `
+          <option value="md">Markdown (.md)</option>
+          <option value="latex">LaTeX (.tex)</option>
+        `;
+
+        const downloadButton = createElement(
+          "button",
+          "download-report-btn",
+          "Download Report",
+        );
+        downloadButton.onclick = () =>
+          downloadReport(downloadButton, formatSelect);
+
+        downloadArea.appendChild(formatSelect);
+        downloadArea.appendChild(downloadButton);
+        botElement.parentElement.appendChild(downloadArea);
+      }
+
+      // =====================================================
+      // TOOL DETECTION
+      // =====================================================
+
       function detectLikelyTool(message) {
         const text = message.toLowerCase();
-
         const mathPattern =
           /(\d+\s*[\+\-\*\/]\s*\d+)|calculate|calculation|math|solve/;
         const ragPattern =
@@ -798,93 +1167,64 @@
           /remember that|save this|store this|keep in memory|memorize/;
         const memoryRecallPattern =
           /what do you remember|recall|my memory|remember about me/;
-
         const webSearchPattern =
-          /latest|current|today|now|recent|news|search web|web search|internet|online|price|version|update|2025|2026|who is|what is happening|trending|release|new model|current ceo|latest version/;
+          /latest|current|today|now|recent|news|search web|internet|online|price|version|update|2025|2026|who is|what is happening|trending|release|new model/;
 
-        if (memorySavePattern.test(text)) {
-          return "Memory Save";
-        }
-
-        if (memoryRecallPattern.test(text)) {
-          return "Memory Recall";
-        }
-
-        if (ragPattern.test(text)) {
-          return "Document Search";
-        }
-
-        if (webSearchPattern.test(text)) {
-          return "Web Search";
-        }
-
-        if (mathPattern.test(text)) {
-          return "Calculator";
-        }
-
+        if (memorySavePattern.test(text)) return "Memory Save";
+        if (memoryRecallPattern.test(text)) return "Memory Recall";
+        if (ragPattern.test(text)) return "Document Search";
+        if (webSearchPattern.test(text)) return "Web Search";
+        if (mathPattern.test(text)) return "Calculator";
         return null;
       }
 
       function addToolProgress(toolName) {
-        const wrapper = document.createElement("div");
-        wrapper.className = "tool-progress";
-
-        const box = document.createElement("div");
-        box.className = "tool-progress-box";
-
-        const icon = document.createElement("span");
-        icon.className = "tool-spinner";
-
-        const text = document.createElement("span");
-        text.textContent = `Using ${toolName}...`;
+        const wrapper = createElement("div", "tool-progress");
+        const box = createElement("div", "tool-progress-box");
+        const icon = createElement("span", "tool-spinner");
+        const text = createElement("span", "", `Using ${toolName}...`);
 
         box.appendChild(icon);
         box.appendChild(text);
         wrapper.appendChild(box);
-
         chatContainer.appendChild(wrapper);
         chatContainer.scrollTop = chatContainer.scrollHeight;
 
-        return {
-          wrapper,
-          icon,
-          text,
-        };
+        return { wrapper, icon, text };
       }
 
       function completeToolProgress(toolProgress, toolName) {
         if (!toolProgress) return;
-
         toolProgress.icon.className = "tool-check";
         toolProgress.icon.textContent = "✓";
         toolProgress.text.textContent = `${toolName} completed`;
       }
 
+      // =====================================================
+      // CONVERSATIONS
+      // =====================================================
+
       async function loadConversations() {
         try {
           const response = await fetch("/conversations");
           const data = await response.json();
-
           conversationList.innerHTML = "";
 
           if (!data.conversations || data.conversations.length === 0) {
-            conversationList.innerHTML = `
-                    <div class="history-item">No chats yet</div>
-                `;
+            conversationList.appendChild(
+              createElement("div", "history-item", "No chats yet"),
+            );
             return;
           }
 
           data.conversations.forEach((conv) => {
-            const item = document.createElement("div");
-            item.className = "history-item";
-
-            if (conv.thread_id === threadId) {
-              item.classList.add("active");
-            }
-
-            item.textContent = conv.title || "New Chat";
+            const item = createElement(
+              "div",
+              "history-item",
+              conv.title || "New Chat",
+            );
+            if (conv.thread_id === threadId) item.classList.add("active");
             item.onclick = () => loadConversation(conv.thread_id);
-
             conversationList.appendChild(item);
           });
         } catch (error) {
@@ -893,13 +1233,24 @@
       }
 
       async function loadConversation(selectedThreadId) {
+        if (workflowRunning || workflowPaused || awaitingPaperSelection) {
+          alert("Please finish the current workflow first.");
+          return;
+        }
+
         threadId = selectedThreadId;
         localStorage.setItem("thread_id", threadId);
+
+        awaitingPaperSelection = false;
+        workflowRunning = false;
+        workflowPaused = false;
+        workflowPauseRequested = false;
+
+        updateWorkflowControls();
 
         try {
           const response = await fetch(`/history/${threadId}`);
           const data = await response.json();
-
           chatContainer.innerHTML = "";
 
           if (!data.messages || data.messages.length === 0) {
@@ -920,49 +1271,33 @@
 
       function renderWelcome() {
         chatContainer.innerHTML = `
-            <div class="welcome" id="welcome">
-                <h1>How can I help you today?</h1>
-                <p>Ask questions, upload documents, use tools, search the web, and chat with memory.</p>
-            </div>
-
-            <div class="cards" id="cards">
-                <div class="card" onclick="usePrompt('Search the web for latest AI agent news.')">
-                    Search latest web info
-                </div>
-
-                <div class="card" onclick="usePrompt('Summarize the document I uploaded.')">
-                    Summarize uploaded document
-                </div>
-
-                <div class="card" onclick="usePrompt('Remember that my channel name is dswithbappy.')">
-                    Save something to memory
-                </div>
-
-                <div class="card" onclick="usePrompt('Calculate 125 * 48 / 6')">
-                    Use calculator tool
-                </div>
-            </div>
+          <div class="welcome" id="welcome">
+            <h1>How can I help you today?</h1>
+            <p>Ask questions, upload documents, search the web, and chat with memory.</p>
+          </div>
+          <div class="cards" id="cards">
+            <div class="card" onclick="usePrompt('Search the web for latest AI agent news.')">Search latest web info</div>
+            <div class="card" onclick="usePrompt('Summarize the document I uploaded.')">Summarize uploaded document</div>
+            <div class="card" onclick="usePrompt('Find recent papers on retrieval-augmented generation')">Find academic papers</div>
+            <div class="card" onclick="usePrompt('Calculate 125 * 48 / 6')">Use calculator tool</div>
+          </div>
         `;
       }
+
+      // =====================================================
+      // SSE PARSER
+      // =====================================================
 
       function parseSSEPart(part) {
         const lines = part
           .split(/\r?\n/)
           .filter((line) => line.trim().startsWith("data:"));
-
-        if (lines.length === 0) {
-          return null;
-        }
-
+        if (!lines.length) return null;
         const jsonText = lines
           .map((line) => line.replace(/^data:\s*/, ""))
           .join("\n")
           .trim();
-
-        if (!jsonText || jsonText === "[DONE]") {
-          return null;
-        }
-
+        if (!jsonText || jsonText === "[DONE]") return null;
         try {
           return JSON.parse(jsonText);
         } catch (error) {
@@ -971,25 +1306,274 @@
         }
       }
 
-      async function sendMessage() {
-        const message = messageInput.value.trim();
+      // =====================================================
+      // PAUSE / RESUME
+      // =====================================================
 
-        if (!message) return;
+      async function pauseWorkflow() {
+        if (!workflowRunning || workflowPaused || workflowPauseRequested)
+          return;
+        workflowPauseRequested = true;
+        pauseBtn.disabled = true;
+        statusText.textContent = "Pause requested...";
 
-        if (isDictating) {
-          stopDictation();
+        try {
+          const response = await fetch("/pause", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ thread_id: threadId }),
+          });
+          const data = await response.json();
+          if (!response.ok) {
+            throw new Error(
+              data.detail ||
+                data.error ||
+                data.message ||
+                "Could not pause workflow.",
+            );
+          }
+          statusText.textContent = data.message || "Pause requested...";
+        } catch (error) {
+          console.error("Pause error:", error);
+          workflowPauseRequested = false;
+          statusText.textContent = "Pause request failed";
+          updateWorkflowControls();
+          alert(error.message);
+        }
+      }
+
+      async function resumeWorkflow() {
+        if (!workflowPaused || workflowRunning) return;
+
+        workflowRunning = true;
+        workflowPaused = false;
+        workflowPauseRequested = false;
+
+        updateWorkflowControls();
+        statusText.textContent = "Resuming workflow...";
+
+        try {
+          const response = await fetch("/resume", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              thread_id: threadId,
+              model: modelSelect.value,
+            }),
+          });
+
+          const data = await response.json();
+          if (!response.ok) {
+            throw new Error(
+              data.detail ||
+                data.error ||
+                data.message ||
+                "Could not resume workflow.",
+            );
+          }
+
+          if (data.status === "awaiting_paper_selection") {
+            workflowRunning = false;
+            workflowPaused = false;
+            awaitingPaperSelection = true;
+
+            const botElement = addMessage(
+              "assistant",
+              data.message || "Please select papers.",
+            );
+            addReportDownloadControls(botElement);
+
+            statusText.textContent = "Waiting for paper selection";
+            updateWorkflowControls();
+            messageInput.focus();
+            return;
+          }
+
+          if (data.paused || data.status === "paused") {
+            workflowRunning = false;
+            workflowPaused = true;
+
+            const botElement = addMessage(
+              "assistant",
+              data.message || "Research paused.",
+            );
+            addReportDownloadControls(botElement);
+
+            statusText.textContent = "Paused";
+            updateWorkflowControls();
+            return;
+          }
+
+          const answer =
+            data.answer || data.report_content || data.report || "";
+          if (answer) {
+            const botElement = addMessage("assistant", answer);
+            if (data.retrieval_details) {
+              const detailsEl = renderRetrievalDetails(data.retrieval_details);
+              if (detailsEl) botElement.appendChild(detailsEl);
+            }
+            addReportDownloadControls(botElement);
+          }
+
+          workflowRunning = false;
+          workflowPaused = false;
+          awaitingPaperSelection = false;
+
+          statusText.textContent = "Ready";
+          updateWorkflowControls();
+          await loadConversations();
+        } catch (error) {
+          console.error("Resume error:", error);
+          workflowRunning = false;
+          workflowPaused = true;
+          statusText.textContent = "Resume failed";
+          addMessage(
+            "assistant",
+            "Could not resume workflow: " + error.message,
+          );
+          updateWorkflowControls();
+        }
+      }
+
+      // =====================================================
+      // SUBMIT PAPER SELECTION
+      // =====================================================
+
+      async function submitPaperSelection() {
+        const selection = messageInput.value.trim();
+        if (!selection) {
+          alert("Please describe which papers you want to select.");
+          return;
         }
 
-        const selectedModel = modelSelect
-          ? modelSelect.value
-          : "nvidia/nemotron-3.5-super-vl:free";
+        if (isDictating) stopDictation();
 
+        const selectedModel = modelSelect.value;
+        addMessage("user", selection);
+
+        messageInput.value = "";
+        messageInput.style.height = "auto";
+
+        awaitingPaperSelection = false;
+        workflowRunning = true;
+        workflowPaused = false;
+        workflowPauseRequested = false;
+
+        updateWorkflowControls();
+        statusText.textContent = "Processing your paper selection...";
+
+        const botElement = addMessage(
+          "assistant",
+          "Processing your selection...",
+        );
+
+        try {
+          const response = await fetch("/resume", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              thread_id: threadId,
+              model: selectedModel,
+              resume_value: selection,
+            }),
+          });
+
+          const data = await response.json();
+          if (!response.ok) {
+            throw new Error(
+              data.error ||
+                data.detail ||
+                "Could not process your paper selection.",
+            );
+          }
+
+          if (data.status === "awaiting_paper_selection") {
+            botElement.textContent =
+              data.message || "Please clarify your paper selection.";
+            addReportDownloadControls(botElement);
+            awaitingPaperSelection = true;
+            workflowRunning = false;
+            workflowPaused = false;
+            statusText.textContent = "Waiting for paper selection";
+            updateWorkflowControls();
+            messageInput.focus();
+            await loadConversations();
+            return;
+          }
+
+          if (data.status === "paused" || data.paused) {
+            botElement.textContent =
+              data.message || "Research workflow paused.";
+            addReportDownloadControls(botElement);
+            workflowRunning = false;
+            workflowPaused = true;
+            statusText.textContent = "Paused";
+            updateWorkflowControls();
+            return;
+          }
+
+          const answer =
+            data.answer || data.report_content || data.report || "";
+          botElement.textContent = answer || "The workflow completed.";
+
+          if (data.retrieval_details) {
+            const detailsEl = renderRetrievalDetails(data.retrieval_details);
+            if (detailsEl) botElement.appendChild(detailsEl);
+          }
+
+          addReportDownloadControls(botElement);
+
+          workflowRunning = false;
+          workflowPaused = false;
+          awaitingPaperSelection = false;
+
+          statusText.textContent = "Ready";
+          updateWorkflowControls();
+          await loadConversations();
+        } catch (error) {
+          console.error("Paper selection error:", error);
+          botElement.textContent =
+            "Could not process your paper selection: " + error.message;
+          addReportDownloadControls(botElement);
+          awaitingPaperSelection = true;
+          workflowRunning = false;
+          workflowPaused = false;
+          statusText.textContent = "Paper selection failed";
+          updateWorkflowControls();
+        } finally {
+          messageInput.focus();
+        }
+      }
+
+      // =====================================================
+      // SEND MESSAGE
+      // =====================================================
+
+      async function sendMessage() {
+        if (awaitingPaperSelection) {
+          await submitPaperSelection();
+          return;
+        }
+
+        if (workflowRunning || workflowPaused) return;
+
+        const message = messageInput.value.trim();
+        if (!message) return;
+
+        if (isDictating) stopDictation();
+
+        const selectedModel = modelSelect.value;
         addMessage("user", message);
 
         messageInput.value = "";
         messageInput.style.height = "auto";
 
-        sendBtn.disabled = true;
+        workflowRunning = true;
+        workflowPaused = false;
+        workflowPauseRequested = false;
+        awaitingPaperSelection = false;
+
+        updateWorkflowControls();
         statusText.textContent = `Thinking with ${selectedModel}...`;
 
         const likelyTool = detectLikelyTool(message);
@@ -1001,34 +1585,68 @@
         }
 
         const botElement = addMessage("assistant", "");
-
         let firstTokenReceived = false;
 
         function handleStreamData(data) {
           if (!data) return;
 
+          if (data.status === "awaiting_paper_selection") {
+            workflowRunning = false;
+            workflowPaused = false;
+            workflowPauseRequested = false;
+            awaitingPaperSelection = true;
+            botElement.textContent = data.message || "Please select papers.";
+            addReportDownloadControls(botElement);
+            statusText.textContent = "Waiting for paper selection";
+            updateWorkflowControls();
+            messageInput.focus();
+            return;
+          }
+
+          if (data.status === "paused") {
+            workflowRunning = false;
+            workflowPaused = true;
+            workflowPauseRequested = false;
+            statusText.textContent = "Paused";
+            if (data.message && !botElement.textContent.trim()) {
+              botElement.textContent = data.message;
+            }
+            updateWorkflowControls();
+          }
+
           if (data.token !== undefined && data.token !== null) {
             if (!firstTokenReceived) {
               firstTokenReceived = true;
-
               if (likelyTool && toolProgress) {
                 completeToolProgress(toolProgress, likelyTool);
               }
-
               statusText.textContent = `Generating with ${selectedModel}...`;
             }
-
-            botElement.textContent += data.token;
+            botElement.appendChild(document.createTextNode(data.token));
             chatContainer.scrollTop = chatContainer.scrollHeight;
+          }
+
+          if (data.retrieval_details) {
+            const detailsEl = renderRetrievalDetails(data.retrieval_details);
+            if (detailsEl) {
+              botElement.appendChild(detailsEl);
+              chatContainer.scrollTop = chatContainer.scrollHeight;
+            }
           }
 
           if (data.error) {
             if (likelyTool && toolProgress) {
               completeToolProgress(toolProgress, likelyTool);
             }
-
-            botElement.textContent += "\n\nError: " + data.error;
+            botElement.appendChild(
+              document.createTextNode("\n\nError: " + data.error),
+            );
+            workflowRunning = false;
+            workflowPaused = false;
+            awaitingPaperSelection = false;
+            workflowPauseRequested = false;
             statusText.textContent = "Ready";
+            updateWorkflowControls();
             chatContainer.scrollTop = chatContainer.scrollHeight;
           }
 
@@ -1036,19 +1654,21 @@
             if (likelyTool && toolProgress && !firstTokenReceived) {
               completeToolProgress(toolProgress, likelyTool);
             }
-
-            statusText.textContent = "Ready";
+            if (!workflowPaused && !awaitingPaperSelection) {
+              workflowRunning = false;
+              workflowPauseRequested = false;
+              statusText.textContent = "Ready";
+              updateWorkflowControls();
+            }
           }
         }
 
         try {
           const response = await fetch("/chat/stream", {
             method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-            },
+            headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              message: message,
+              message,
               thread_id: threadId,
               model: selectedModel,
             }),
@@ -1056,87 +1676,110 @@
 
           if (!response.ok) {
             let errorText = "Request failed.";
-
             try {
               const errorData = await response.json();
-              errorText = errorData.detail || errorData.message || errorText;
-            } catch (error) {
-              console.error("Could not parse error response:", error);
-            }
+              errorText =
+                errorData.detail ||
+                errorData.message ||
+                errorData.error ||
+                errorText;
+            } catch (error) {}
 
             botElement.textContent = errorText;
+
+            workflowRunning = false;
+            workflowPaused = false;
+            awaitingPaperSelection = false;
+            workflowPauseRequested = false;
+
+            updateWorkflowControls();
+            addReportDownloadControls(botElement);
             return;
           }
 
           if (!response.body) {
             botElement.textContent =
               "Streaming is not supported by this browser.";
+            workflowRunning = false;
+            workflowPaused = false;
+            awaitingPaperSelection = false;
+            workflowPauseRequested = false;
+            updateWorkflowControls();
+            addReportDownloadControls(botElement);
             return;
           }
 
           const reader = response.body.getReader();
           const decoder = new TextDecoder("utf-8");
-
           let buffer = "";
 
           while (true) {
             const { value, done } = await reader.read();
-
-            if (done) {
-              break;
-            }
-
+            if (done) break;
             buffer += decoder.decode(value, { stream: true });
-
             const parts = buffer.split(/\r?\n\r?\n/);
             buffer = parts.pop() || "";
-
             for (const part of parts) {
               const data = parseSSEPart(part);
               handleStreamData(data);
             }
           }
 
-          /*
-                Important fix:
-                Sometimes the final streamed response does not end with "\n\n".
-                In that case, the final data remains inside buffer.
-                This part makes sure the leftover buffer is also displayed.
-            */
           buffer += decoder.decode();
-
           if (buffer.trim()) {
             const data = parseSSEPart(buffer);
             handleStreamData(data);
           }
-        } catch (error) {
-          console.error("Streaming error:", error);
 
-          if (likelyTool && toolProgress) {
-            completeToolProgress(toolProgress, likelyTool);
+          if (botElement.textContent.trim()) {
+            addReportDownloadControls(botElement);
           }
 
+          if (!workflowPaused && !awaitingPaperSelection) {
+            workflowRunning = false;
+            workflowPauseRequested = false;
+            updateWorkflowControls();
+          }
+        } catch (error) {
+          console.error("Streaming error:", error);
+          if (likelyTool && toolProgress)
+            completeToolProgress(toolProgress, likelyTool);
           botElement.textContent = "Something went wrong: " + error.message;
+          workflowRunning = false;
+          workflowPaused = false;
+          awaitingPaperSelection = false;
+          workflowPauseRequested = false;
+          updateWorkflowControls();
+          addReportDownloadControls(botElement);
         } finally {
-          sendBtn.disabled = false;
-          statusText.textContent = "Ready";
+          sendBtn.disabled = workflowRunning || workflowPaused;
+          if (awaitingPaperSelection)
+            statusText.textContent = "Waiting for paper selection";
+          else if (workflowPaused) statusText.textContent = "Paused";
+          else if (!workflowRunning) statusText.textContent = "Ready";
+          updateWorkflowControls();
           messageInput.focus();
-
           await loadConversations();
         }
       }
 
-      async function uploadFile() {
-        const fileInput = document.getElementById("fileInput");
+      // =====================================================
+      // DOCUMENT UPLOAD
+      // =====================================================
 
-        if (!fileInput.files.length) {
+      async function uploadFile() {
+        if (workflowRunning || workflowPaused || awaitingPaperSelection) {
+          alert("Please finish the current workflow before uploading.");
+          document.getElementById("fileInput").value = "";
           return;
         }
+
+        const fileInput = document.getElementById("fileInput");
+        if (!fileInput.files.length) return;
 
         const file = fileInput.files[0];
 
         addMessage("user", `📎 Uploaded document: ${file.name}`);
-
         const toolProgress = addToolProgress("Document Ingestion");
         statusText.textContent = "Using Document Ingestion...";
 
@@ -1149,49 +1792,72 @@
             method: "POST",
             body: formData,
           });
-
           const data = await response.json();
-
           completeToolProgress(toolProgress, "Document Ingestion");
 
           if (data.success) {
-            addMessage(
+            const botElement = addMessage(
               "assistant",
               data.message +
                 "\n\nYou can now ask questions about this document.",
             );
-
+            addReportDownloadControls(botElement);
             await loadConversations();
           } else {
-            addMessage("assistant", "Upload failed: " + data.message);
+            const botElement = addMessage(
+              "assistant",
+              "Upload failed: " + data.message,
+            );
+            addReportDownloadControls(botElement);
           }
         } catch (error) {
           completeToolProgress(toolProgress, "Document Ingestion");
-          addMessage("assistant", "Upload failed: " + error.message);
+          const botElement = addMessage(
+            "assistant",
+            "Upload failed: " + error.message,
+          );
+          addReportDownloadControls(botElement);
         }
 
         statusText.textContent = "Ready";
         fileInput.value = "";
       }
 
+      // =====================================================
+      // NEW CHAT
+      // =====================================================
+
       async function newChat() {
+        if (workflowRunning || workflowPaused || awaitingPaperSelection) {
+          alert(
+            "Please finish the current workflow before starting a new chat.",
+          );
+          return;
+        }
+
         threadId = crypto.randomUUID();
         localStorage.setItem("thread_id", threadId);
 
-        if (isDictating) {
-          stopDictation();
-        }
+        awaitingPaperSelection = false;
+        workflowRunning = false;
+        workflowPaused = false;
+        workflowPauseRequested = false;
 
+        if (isDictating) stopDictation();
+
+        updateWorkflowControls();
         renderWelcome();
         await loadConversations();
         messageInput.focus();
       }
 
-      loadConversations();
+      // =====================================================
+      // INIT
+      // =====================================================
 
-      if (threadId) {
-        loadConversation(threadId);
-      }
+      loadConversations();
+      if (threadId) loadConversation(threadId);
+      updateWorkflowControls();
     </script>
   </body>
 </html>
