@@ -5,7 +5,7 @@ from typing import Any
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.types import interrupt
 
-from agent_tools import (
+from Tools.agent_tools import (
     openALex_search,
     scrape_selected_papers,
     ingest_academic_papers,
@@ -13,16 +13,19 @@ from agent_tools import (
 
 
 def get_metadata(paper):
+    # Handle both wrapped and flat metadata.
     return paper.get("metadata", paper)
 
 
 def get_authors_text(authors):
+    # Format author lists for search results.
     if isinstance(authors, list):
         return ", ".join(str(a) for a in authors)
     return str(authors or "N/A")
 
 
 def normalize_pdf_urls(value):
+    # Convert one or more PDF links to a list for scraping.
     if isinstance(value, str):
         return [value] if value else []
     if isinstance(value, list):
@@ -31,6 +34,7 @@ def normalize_pdf_urls(value):
 
 
 def get_paper_identity(paper):
+    # Use stable IDs to avoid duplicate papers.
     metadata = get_metadata(paper)
     openalex_id = metadata.get("openalex_id")
     if openalex_id:
@@ -47,6 +51,7 @@ def get_paper_identity(paper):
 
 
 def merge_unique_papers(existing_papers, new_papers):
+    # Keep earlier results without adding duplicates.
     merged = []
     seen = set()
     for paper in (existing_papers or []) + (new_papers or []):
@@ -62,6 +67,7 @@ def merge_unique_papers(existing_papers, new_papers):
 
 
 def format_papers_for_user(papers, requested_count=None):
+    # Show paper details so users can choose what to read.
     if not papers:
         return "No suitable research papers were found."
     output = [f"I found **{len(papers)} unique research paper(s)**."]
@@ -110,6 +116,7 @@ def format_papers_for_user(papers, requested_count=None):
 
 
 def get_selection_context(papers):
+    # Match model selection numbers to the displayed list.
     return [
         {"number": i, "metadata": get_metadata(p)}
         for i, p in enumerate(papers, start=1)
@@ -117,6 +124,7 @@ def get_selection_context(papers):
 
 
 def extract_llm_text(response):
+    # Handle different response formats before parsing.
     content = getattr(response, "content", response)
     if isinstance(content, str):
         return content.strip()
@@ -130,6 +138,7 @@ def extract_llm_text(response):
 
 
 def parse_json_response(response):
+    # Extract JSON decisions even when the response includes code fences.
     text = extract_llm_text(response)
     text = re.sub(r"^```(?:json)?\s*", "", text.strip(), flags=re.IGNORECASE)
     text = re.sub(r"\s*```$", "", text.strip())
@@ -151,6 +160,7 @@ def parse_json_response(response):
 
 
 def normalize_selection_decision(decision, paper_count):
+    # Check actions and paper numbers before processing selections.
     if not isinstance(decision, dict):
         return {
             "action": "clarify",
@@ -252,6 +262,7 @@ def normalize_selection_decision(decision, paper_count):
 
 
 def search_openalex(topic, limit):
+    # Reject unexpected search results instead of silently using them.
     if limit <= 0:
         return []
     print(f"[OPENALEX] searching topic={topic!r} limit={limit}")
@@ -264,92 +275,146 @@ def search_openalex(topic, limit):
 
 
 def create_freshness_search_node(query_expansion):
+    # Find candidate papers before asking the user which ones to process.
     def freshness_search_node(state):
+        # Mark the start of paper discovery.
         print("\n========== FRESHNESS SEARCH ==========")
+        # Use the resolved topic, with the original user message as a fallback.
         original_query = (
             state.get("original_query") or state.get("query")
             or state.get("user_message") or ""
         ).strip()
+        # Log the topic and prior status for search troubleshooting.
         print(f"[FRESHNESS] original_query={original_query!r}")
+        # Show the previous workflow state before starting search.
         print(f"[FRESHNESS] workflow_status(before)="
               f"{state.get('workflow_status')!r}")
 
+        # A search needs a research topic.
         if not original_query:
+            # Return a recoverable error instead of searching with an empty topic.
             return {
                 "workflow_status": "freshness_failed",
                 "error": "Research query is empty.",
                 "messages": [AIMessage(content="Please provide a research topic.")],
             }
 
+        # Normalize the requested count and keep it within the supported range.
         try:
+            # Convert the requested count to an integer.
             requested_count = int(state.get("requested_paper_count", 10))
+            # Keep the count between one and fifty.
             requested_count = max(1, min(requested_count, 50))
         except (ValueError, TypeError):
+            # Use ten papers when the stored count is invalid.
             requested_count = 10
+        # Log the final number of papers to search for.
         print(f"[FRESHNESS] requested_count={requested_count}")
 
+        # Load prior candidates and search history for possible continuation.
         existing_papers = state.get("research_papers", []) or []
+        # Copy prior queries so the current search can extend its history.
         previous_queries = list(state.get("search_queries", []) or [])
+        # Restore the number of earlier query expansions.
         expansion_attempts = int(state.get("expansion_attempts", 0) or 0)
+        # Continue discovery only when the previous state records a "search more" request.
         is_search_more = state.get("workflow_status") == "search_more_requested"
+        # Show whether this search is extending an existing result list.
         print(f"[FRESHNESS] is_search_more={is_search_more}, "
               f"existing_papers={len(existing_papers)}")
 
+        # Keep existing results only when the user asks for more.
         if is_search_more:
+            # Add the requested amount to the current candidate count.
             target_count = len(existing_papers) + requested_count
+            # Start with previous candidates so new searches extend the list.
             papers = list(existing_papers)
         else:
+            # Start a new search with a clean candidate list and query history.
             target_count = requested_count
+            # Start with no papers so old-topic results cannot carry over.
             papers = []
+            # Clear query history before searching a new topic.
             previous_queries = []
+            # Reset expansion count for the new search.
             expansion_attempts = 0
 
+        # Clear old results when the user starts a new topic.
         if not is_search_more:
+            # Handle errors from the initial OpenAlex search.
             try:
+                # Search OpenAlex for the original topic first.
                 initial_results = search_openalex(
                     topic=original_query, limit=requested_count
                 )
+                # Add distinct results and remember the search query.
                 papers = merge_unique_papers(papers, initial_results)
+                # Save the original query only once in the search history.
                 if original_query not in previous_queries:
+                    # Preserve the query to prevent duplicate expansions.
                     previous_queries.append(original_query)
+                # Log the number of unique candidates found.
                 print(f"[FRESHNESS] after initial search: {len(papers)} paper(s)")
             except Exception as exc:
+                # Return the provider error so the workflow does not pretend search succeeded.
                 print(f"[FRESHNESS ERROR] initial search failed: {exc}")
+                # Return a failed search state so the graph can stop cleanly.
                 return {
                     "workflow_status": "freshness_failed",
                     "error": str(exc),
                     "messages": [AIMessage(content=f"OpenAlex search failed: {str(exc)}")],
                 }
 
+        # Limit extra searches to avoid repeated provider calls.
         while len(papers) < target_count and expansion_attempts < 3:
+            # Search only for the number of candidates still missing.
             remaining_count = target_count - len(papers)
+            # Show how many additional papers are needed and the attempt number.
             print(f"[FRESHNESS] expanding: need {remaining_count} more, "
                   f"attempt {expansion_attempts + 1}/3")
+            # Handle errors from query expansion and the additional search.
             try:
+                # Generate a new query based on the topic and previous attempts.
                 expanded_result = query_expansion.invoke({
                     "original_topic": original_query,
                     "previous_queries": previous_queries,
                 })
+                # Convert the expansion response into a query string.
                 expanded_query = extract_llm_text(expanded_result).strip()
+                # Show the query that will be searched.
                 print(f"[FRESHNESS] expanded_query={expanded_query!r}")
+                # Stop if expansion returned nothing new.
                 if not expanded_query or expanded_query in previous_queries:
+                    # Explain why expansion stopped.
                     print("[FRESHNESS] no new expansion, stopping")
+                    # Stop this loop when no further result is available.
                     break
+                # Record the query and count this expansion attempt.
                 previous_queries.append(expanded_query)
+                # Update expansion_attempts with the current result.
                 expansion_attempts += 1
+                # Search OpenAlex for additional candidates.
                 new_results = search_openalex(
                     topic=expanded_query, limit=remaining_count
                 )
+                # Measure the additions after deduplicating the returned papers.
                 before = len(papers)
+                # Add unique results without duplicating earlier papers.
                 papers = merge_unique_papers(papers, new_results)
+                # Report how many papers this expansion added.
                 print(f"[FRESHNESS] expansion added {len(papers) - before} "
                       f"new paper(s), total={len(papers)}")
             except Exception as exc:
+                # Keep existing candidates when an optional expansion fails.
                 print(f"[FRESHNESS] expansion error: {exc}")
+                # Stop this loop when no further result is available.
                 break
 
+        # Stop cleanly when no papers are found.
         if not papers:
+            # Return empty search state so later steps do not request a selection.
             print("[FRESHNESS] no papers found — returning freshness_no_papers")
+            # Return the empty result so no paper-selection prompt is shown.
             return {
                 "original_query": original_query,
                 "query": original_query,
@@ -364,12 +429,15 @@ def create_freshness_search_node(query_expansion):
                 ))],
             }
 
+        # Prepare the candidate list shown to the user.
         paper_list_message = format_papers_for_user(
             papers, requested_count=target_count
         )
+        # Log that discovery finished and a user choice is now needed.
         print(f"[FRESHNESS] DONE — {len(papers)} paper(s), "
               f"status=awaiting_paper_selection")
 
+        # Save candidates and pause the workflow for paper selection.
         return {
             "original_query": original_query,
             "query": original_query,
@@ -385,6 +453,7 @@ def create_freshness_search_node(query_expansion):
 
 
 def interpret_paper_selection(llm, papers, user_message):
+    # Limit selections to papers shown to the user.
     candidates = get_selection_context(papers)
 
     system_prompt = """
@@ -456,50 +525,73 @@ Classify and return JSON only.
 
 def create_freshness_selection_node(llm, query_expansion):
 
+    # Wait for the user to choose papers before processing them.
     def freshness_selection_node(state):
+        # Mark the start of user paper selection.
         print("\n========== FRESHNESS SELECTION ==========")
+        # Load the candidates produced by paper discovery.
         papers = state.get("research_papers", []) or []
+        # Show how many candidates the user can choose from.
         print(f"[SELECTION] {len(papers)} candidate paper(s)")
+        # There is nothing to select when no papers were found.
         if not papers:
+            # Stop rather than asking the user to choose from an empty list.
             return {
                 "workflow_status": "freshness_failed",
                 "error": "No candidate papers are available.",
                 "messages": [AIMessage(content="No papers available.")],
             }
 
+        # Tailor clarification text to the previous retrieval outcome.
         prev_status = state.get("workflow_status", "")
+        # Ask for more sources after retrieval found too little evidence.
         if prev_status == "retrieval_insufficient":
+            # Tell the user they can add papers or search again.
             clarification_message = (
                 "I couldn't find enough relevant content. Please select "
                 "additional papers or say 'search for more papers'."
             )
+        # Explain the failed selection when retrieval could not run.
         elif prev_status == "retrieval_failed":
+            # Ask the user to review the available candidates.
             clarification_message = (
                 "The previous selection didn't have enough content. "
                 "Please review the papers below."
             )
         else:
+            # Ask for an initial selection when there was no prior failure.
             clarification_message = "Please tell me which papers you want to process."
 
+        # Count unclear replies so the workflow can eventually exit.
         clarify_attempts = 0
 
+        # Ask again when the user's choice is unclear.
         while True:
+            # Pause the graph and show the candidates with a selection prompt.
             print(f"[SELECTION] firing interrupt (attempt {clarify_attempts + 1})")
+            # Pause until the user responds to the selection prompt.
             user_message = interrupt({
                 "type": "paper_selection",
                 "message": clarification_message,
                 "papers": get_selection_context(papers),
             })
+            # Log the response received when the graph resumes.
             print(f"[SELECTION] interrupt resumed with: {user_message!r}")
+            # Convert non-text replies to text before interpretation.
             if not isinstance(user_message, str):
+                # Convert other response types to text before interpretation.
                 user_message = str(user_message)
 
+            # Handle errors while interpreting the user's selection.
             try:
+                # Convert the user's natural-language reply into a selection action.
                 decision = interpret_paper_selection(
                     llm=llm, papers=papers, user_message=user_message
                 )
             except Exception as exc:
+                # Ask for clarification if the model cannot interpret the reply.
                 print(f"[SELECTION] interpretation failed: {exc}")
+                # Default to clarification when selection interpretation fails.
                 decision = {
                     "action": "clarify",
                     "selected_numbers": [],
@@ -509,83 +601,125 @@ def create_freshness_selection_node(llm, query_expansion):
                     ),
                 }
 
+            # Read the action, referenced paper numbers, and response message.
             action = decision.get("action", "clarify")
+            # Read which candidate papers the user referred to.
             selected_numbers = decision.get("selected_numbers", [])
+            # Read the message to return with the selected action.
             message = decision.get("message", "Please clarify.")
+            # Log the normalized action before following its route.
             print(f"[SELECTION] action={action} numbers={selected_numbers}")
 
+            # Handle each selection action on its own path.
             if action == "search_more":
+                # Return to discovery when the user requests more candidates.
                 return {
                     "workflow_status": "search_more_requested",
                     "messages": [AIMessage(content=message)],
                 }
 
+            # Handle questions that refer to the current topic or selected papers.
             if action == "answer_question":
+                # Keep only valid, unique paper numbers referenced in the question.
                 valid_referred_nums = []
+                # Check every paper number mentioned in the follow-up.
                 for num in (selected_numbers or []):
+                    # Ignore references that cannot be converted to numbers.
                     try:
+                        # Normalize each referenced number before checking its range.
                         n = int(num)
                     except (ValueError, TypeError):
+                        # Skip this item and continue with the next one.
                         continue
+                    # Ignore papers outside the displayed candidate list.
                     if 1 <= n <= len(papers) and n not in valid_referred_nums:
+                        # Keep this paper number for follow-up retrieval.
                         valid_referred_nums.append(n)
 
+                # Scrape only papers that have not already been processed.
                 if valid_referred_nums:
+                    # Resolve the selected indices to paper records.
                     referred_papers = [papers[n - 1] for n in valid_referred_nums]
+                    # Show which papers the follow-up refers to.
                     print(f"[SELECTION] answer_question referring to "
                           f"{len(referred_papers)} paper(s)")
+                    # Find which referenced papers are already available locally.
                     existing_processed = state.get("processed_papers", []) or []
+                    # Load earlier selections so they are not lost on follow-up.
                     existing_selected = state.get("selected_papers", []) or []
+                    # Build identities so repeated references do not trigger duplicate scraping.
                     existing_identities = {
                         get_paper_identity(p) for p in existing_processed
                         if get_paper_identity(p)
                     }
+                    # Keep only papers that still need their content extracted.
                     to_scrape = [
                         p for p in referred_papers
                         if get_paper_identity(p) not in existing_identities
                     ]
 
+                    # Collect successfully scraped papers for indexing.
                     scraped_papers = []
+                    # Scrape only if at least one referenced paper is new.
                     if to_scrape:
+                        # Handle scrape failures without losing the follow-up.
                         try:
+                            # Scrape newly referenced papers before retrieval.
                             scrape_result = scrape_selected_papers.invoke(
                                 {"papers": to_scrape}
                             )
+                            # Read successful scrape results from the tool response.
                             if isinstance(scrape_result, dict):
+                                # Keep the papers returned by the scraper.
                                 scraped_papers = scrape_result.get(
                                     "scraped_papers", []
                                 ) or []
+                                # Show how many referenced papers were scraped.
                                 print(f"[SELECTION] scraped "
                                       f"{len(scraped_papers)} referred paper(s)")
                         except Exception as exc:
+                            # Keep the follow-up usable even if scraping fails.
                             print(f"[SELECTION] scrape failed: {exc}")
 
+                    # Prepare ingestion state in case no new papers were scraped.
                     ingestion_result = {}
+                    # Index only when scraping produced paper text.
                     if scraped_papers:
+                        # Handle indexing failures without losing the follow-up.
                         try:
+                            # Index new paper text so retrieval can answer the follow-up.
                             ingestion_result = ingest_academic_papers.invoke(
                                 {"scraped_papers": scraped_papers}
                             )
+                            # Ignore malformed tool output rather than storing the wrong shape.
                             if not isinstance(ingestion_result, dict):
+                                # Clear malformed ingestion output before using it.
                                 ingestion_result = {}
+                            # Show how many chunks were indexed.
                             print(f"[SELECTION] ingested chunks="
                                   f"{ingestion_result.get('chunks_inserted', 0)}")
                         except Exception as exc:
+                            # Preserve the question path even if optional ingestion fails.
                             print(f"[SELECTION] ingestion failed: {exc}")
 
+                    # Keep both the prior selection and the newly referenced papers.
                     all_selected = merge_unique_papers(
                         existing_selected, referred_papers
                     )
+                    # Keep the prior processed records and any newly scraped records.
                     all_processed = merge_unique_papers(
                         existing_processed, scraped_papers
                     )
+                    # Merge chunk counts so existing ingestion details remain available.
                     existing_ingested = dict(
                         state.get("ingested_paper_chunks") or {}
                     )
+                    # Add new paper chunk counts to the existing totals.
                     existing_ingested.update(
                         ingestion_result.get("paper_chunk_counts") or {}
                     )
 
+                    # Route paper-specific questions back to retrieval.
                     return {
                         "user_message": user_message,
                         "query": user_message,
@@ -601,6 +735,7 @@ def create_freshness_selection_node(llm, query_expansion):
                         )],
                     }
 
+                # Answer general follow-ups without requiring paper-specific retrieval.
                 return {
                     "user_message": user_message,
                     "query": user_message,
@@ -614,8 +749,11 @@ def create_freshness_selection_node(llm, query_expansion):
                     "messages": [AIMessage(content=message or "Let me answer that.")],
                 }
 
+            # Drop old candidates when the user changes topics.
             if action == "new_query":
+                # Log the topic change before returning to classification.
                 print("[SELECTION] new_query — bouncing back to supervisor")
+                # Clear prior paper state so the new topic starts cleanly.
                 return {
                     "user_message": user_message,
                     "query": user_message,
@@ -628,10 +766,15 @@ def create_freshness_selection_node(llm, query_expansion):
                     "messages": [AIMessage(content=message or "Okay, let me switch.")],
                 }
 
+            # Limit retries so unclear choices do not loop forever.
             if action != "select":
+                # Count the unclear response and report the retry.
                 clarify_attempts += 1
+                # Show how many clarification attempts have been made.
                 print(f"[SELECTION] clarify attempt {clarify_attempts}")
+                # Hand control back to the supervisor after too many unclear replies.
                 if clarify_attempts >= 3:
+                    # Return paper-specific follow-up state to academic retrieval.
                     return {
                         "workflow_status": "new_query_handoff",
                         "next_agent": "supervisor",
@@ -640,64 +783,106 @@ def create_freshness_selection_node(llm, query_expansion):
                             "Let me start over."
                         ))],
                     }
+                # Use the model's clarification text for the next prompt.
                 clarification_message = message
+                # Skip this item and continue with the next one.
                 continue
 
+            # Reject unexpected selection data and ask the user to clarify.
             if not isinstance(selected_numbers, list):
+                # Ask the user to clarify an invalid selection response.
                 clarification_message = "Please clarify which papers."
+                # Skip this item and continue with the next one.
                 continue
 
+            # Collect valid unique one-based indices from the response.
             valid_numbers = []
+            # Check every index returned by the selection model.
             for number in selected_numbers:
+                # Ignore values that are not valid integers.
                 try:
+                    # Convert numeric strings to indices.
                     number = int(number)
                 except (ValueError, TypeError):
+                    # Skip this item and continue with the next one.
                     continue
+                # Ignore invalid or repeated indices.
                 if 1 <= number <= len(papers) and number not in valid_numbers:
+                    # Keep this valid paper number in the selection.
                     valid_numbers.append(number)
 
+            # Ask again when no valid papers were selected.
             if not valid_numbers:
+                # Ask the user to clarify when no valid numbers were supplied.
                 clarification_message = (
                     "I couldn't identify your intended papers. Please clarify."
                 )
+                # Skip this item and continue with the next one.
                 continue
 
+            # Resolve selected indices to candidate paper records.
             selected_papers = [papers[number - 1] for number in valid_numbers]
+            # Log the final selection before leaving the clarification loop.
             print(f"[SELECTION] selected papers: {valid_numbers}")
+            # Stop this loop when no further result is available.
             break
 
+        # Reuse processed papers to avoid scraping them again.
+        # Load prior selections and processed papers for deduplication.
         existing_processed = state.get("processed_papers", []) or []
+        # Load earlier selections so newly selected papers are added to them.
         existing_selected = state.get("selected_papers", []) or []
 
+        # Build IDs for previously processed papers.
         existing_identities = {
             get_paper_identity(p) for p in existing_processed
             if get_paper_identity(p)
         }
+        # Select only records that still need scraping.
         to_scrape = [
             p for p in selected_papers
             if get_paper_identity(p) not in existing_identities
         ]
+        # Log how many new papers need extraction.
         print(f"[SELECTION] to_scrape={len(to_scrape)}")
 
+        # Initialize scrape results so the later response always has consistent values.
         scraped_papers = []
+        # Collect papers that the scraper could not process.
         failed_papers = []
+        # Start the successful scrape count at zero.
         scraped_count = 0
+        # Start the failed scrape count at zero.
         failed_count = 0
 
+        # Report scraping failures because retrieval needs extracted text.
         if to_scrape:
+            # Handle errors from scraping newly selected papers.
             try:
+                # Extract text from newly selected papers.
                 scrape_result = scrape_selected_papers.invoke({"papers": to_scrape})
+                # Reject unexpected tool output rather than misreading its fields.
                 if not isinstance(scrape_result, dict):
+                    # Reject tool output that does not contain expected result fields.
                     raise TypeError("scrape_selected_papers must return dict.")
+                # Store successful and failed scrape results for the workflow response.
                 scraped_papers = scrape_result.get("scraped_papers", [])
+                # Keep failed records so the user can see which sources were unavailable.
                 failed_papers = scrape_result.get("failed_papers", []) or []
+                # Use returned counts or derive them from result lists.
                 scraped_count = scrape_result.get("scraped_count", len(scraped_papers))
+                # Read the failed count or derive it from failed records.
                 failed_count = scrape_result.get("failed_count", len(failed_papers))
+                # Ensure successful records can be passed to the indexer.
                 if not isinstance(scraped_papers, list):
+                    # Reject results that cannot be passed to the indexer.
                     raise TypeError("scraped_papers must be a list.")
+                # Report successful and failed scrape totals.
                 print(f"[SELECTION] scraped={scraped_count} failed={failed_count}")
             except Exception as exc:
+                # Return an explicit failure so retrieval does not use missing text.
                 print(f"[SELECTION] scraping failed: {exc}")
+                # Return the scraping error and keep the selected papers visible.
                 return {
                     "selected_papers": selected_papers,
                     "workflow_status": "freshness_scraping_failed",
@@ -707,8 +892,11 @@ def create_freshness_selection_node(llm, query_expansion):
                     ))],
                 }
 
+            # Stop when no selected paper could be extracted.
             if not scraped_papers:
+                # Explain that scraping produced no usable paper text.
                 print("[SELECTION] none scraped successfully")
+                # Return the failed paper list when none could be extracted.
                 return {
                     "selected_papers": selected_papers,
                     "processed_papers": existing_processed,
@@ -720,18 +908,27 @@ def create_freshness_selection_node(llm, query_expansion):
                     ))],
                 }
 
+        # Start with an empty result when no new papers need indexing.
         ingestion_result = {}
+        # Add only successfully scraped papers to the index.
         if scraped_papers:
+            # Handle errors from adding paper text to the retrieval index.
             try:
+                # Add extracted paper text to the academic retrieval store.
                 raw_ingestion = ingest_academic_papers.invoke(
                     {"scraped_papers": scraped_papers}
                 )
+                # Keep only structured ingestion results.
                 if isinstance(raw_ingestion, dict):
+                    # Save the structured indexing result for later retrieval.
                     ingestion_result = raw_ingestion
+                # Show how many chunks were added to the index.
                 print(f"[SELECTION] ingested chunks="
                       f"{ingestion_result.get('chunks_inserted', 0)}")
             except Exception as exc:
+                # Return an explicit error if indexing fails.
                 print(f"[SELECTION] ingestion failed: {exc}")
+                # Return the indexing failure so retrieval does not run on missing chunks.
                 return {
                     "selected_papers": selected_papers,
                     "processed_papers": merge_unique_papers(
@@ -745,14 +942,20 @@ def create_freshness_selection_node(llm, query_expansion):
                     ))],
                 }
 
+        # Keep earlier paper choices when adding the new ones.
+        # Combine old and new selections without duplicates.
         all_selected = merge_unique_papers(existing_selected, selected_papers)
+        # Combine old and newly processed records without duplicates.
         all_processed = merge_unique_papers(existing_processed, scraped_papers)
 
+        # Carry existing chunk counts forward and add counts from this ingestion.
         existing_ingested = dict(state.get("ingested_paper_chunks") or {})
+        # Merge newly indexed chunk counts with the conversation's existing counts.
         existing_ingested.update(
             ingestion_result.get("paper_chunk_counts") or {}
         )
 
+        # Summarize preparation results for the user.
         completion_message = (
             "### Paper preparation completed\n\n"
             f"- Newly selected papers: {len(selected_papers)}\n"
@@ -763,9 +966,11 @@ def create_freshness_selection_node(llm, query_expansion):
             "Proceeding to retrieve relevant content."
         )
 
+        # Log the final number of selected and processed papers.
         print(f"[SELECTION] DONE — total selected={len(all_selected)}, "
               f"processed={len(all_processed)}")
 
+        # Save paper state and send the graph to academic retrieval.
         return {
             "selected_papers": all_selected,
             "processed_papers": all_processed,

@@ -45,3 +45,7 @@ sentence-transformers
 langchain-huggingface
 rank-bm25
 langchain-openai
+
+PyJWT>=2.8
+passlib>=1.7.4
+email-validator>=2.1

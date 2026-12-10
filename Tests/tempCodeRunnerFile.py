@@ -60,54 +60,68 @@ class ToolExecution(TypedDict, total=False):
 
 class ResearchState(MessagesState, total=False):
 
+    # USER AND CONVERSATION
     user_id: str
     thread_id: str
     user_message: str
     query: str
     original_query: str
-    retrieval_query: str
 
+    # ACADEMIC SEARCH TRACKING
     search_queries: list[str]
     expansion_attempts: int
 
+    # WORKFLOW ROUTING
     task_type: str
     current_agent: str
     next_agent: str
     workflow_status: str
     output_mode: str
 
+    # COMBINED ANSWER
     combined_evidence_context: str
     answer: str
 
+    # INTERNAL KNOWLEDGE BASE RAG
     internal_retrieved_chunks: list[dict[str, Any]]
     internal_retrieved_context: str
     internal_rag_statistics: dict[str, Any]
 
+    # DOCUMENT UPLOAD
     uploaded_documents: list[UploadedDocument]
     processed_documents: list[UploadedDocument]
     failed_documents: list[dict[str, Any]]
     uploaded_document_text: str
 
+    # ACADEMIC PAPER SEARCH AND SELECTION
     research_papers: list[ResearchPaper]
     selected_papers: list[ResearchPaper]
     requested_paper_count: int
 
+    # PAPER PROCESSING
     processed_papers: list[dict[str, Any]]
     failed_papers: list[dict[str, Any]]
-    ingested_paper_chunks: dict[str, int]
 
+    # ACADEMIC RAG
     retrieved_chunks: list[ResearchChunk]
     retrieved_context: str
     academic_rag_statistics: dict[str, Any]
 
+    # ACADEMIC RAG QUALITY FORMULA
     papers_avg: float
     chunks_avg: float
     paper_coverage: float
     quality_score: float
 
+    # Q = 10 * (0.4 * papers_avg
+    #           + 0.4 * chunks_avg
+    #           + 0.2 * paper_coverage)
+
+    # CITATIONS AND REFERENCES
     citations: list[dict[str, Any]]
     references: list[dict[str, Any]]
 
+    # REPORT GENERATION AND CRITIC
     report: str
     report_content: str
     source_evidence_chunks: list[ResearchChunk]
@@ -116,27 +130,34 @@ class ResearchState(MessagesState, total=False):
     critic_evaluation: dict[str, Any]
     critic_feedback: list[dict[str, Any]]
     critique: str
+
     report_approved: bool
 
+    # REVISION TRACKING
     revision_count: int
     max_retries: int
 
+    # REPORT HISTORY AND STATUS
     report_history: list[dict[str, Any]]
     report_status: str
     report_available: bool
     quality_target_met: bool
 
+    # TOOL TRACKING
     tools_used: list[str]
     tool_statistics: dict[str, int]
     tool_executions: list[ToolExecution]
 
+    # REPORT EXPORT
     report_format: str
     export_result: dict[str, Any]
     download_file_path: str
 
+    # PAUSE AND RESUME
     pause_requested: bool
     resume_requested: bool
     is_paused: bool
 
+    # ERROR HANDLING
     error: str
     errors: list[str]

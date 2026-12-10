@@ -5,11 +5,12 @@ from typing import Any
 from langchain_core.messages import AIMessage, SystemMessage, HumanMessage
 from langgraph.graph import END
 
-from state import ResearchState
-from agent_tools import search_uploaded_documents
+from Agent.state import ResearchState
+from Tools.agent_tools import search_uploaded_documents
 
 
 def extract_response_text(response):
+    # Handle different response formats consistently.
     content = getattr(response, "content", response)
     if isinstance(content, str):
         return content
@@ -25,6 +26,7 @@ def extract_response_text(response):
 
 
 def get_user_message(state):
+    # Find the latest user message in the current state or chat history.
     user_message = state.get("user_message", "")
     if user_message:
         return str(user_message).strip()
@@ -37,6 +39,7 @@ def get_user_message(state):
 
 
 def get_conversation_history(state, current_user_message, max_messages=12):
+    # Keep enough history for follow-ups without sending the entire conversation.
     messages = state.get("messages", []) or []
     conversation = []
     for message in messages:
@@ -91,6 +94,7 @@ def get_conversation_history(state, current_user_message, max_messages=12):
 
 
 def parse_decision(response_text):
+    # Accept fenced JSON but reject invalid decisions.
     cleaned = response_text.strip()
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s*```$", "", cleaned)
@@ -105,6 +109,7 @@ def parse_decision(response_text):
 
 
 def normalize_requested_paper_count(value):
+    # Limit paper counts to prevent oversized searches.
     try:
         if isinstance(value, bool):
             return 10
@@ -121,6 +126,7 @@ def normalize_requested_paper_count(value):
 
 
 def get_document_ids(state):
+    # Limit document search to this conversation's uploads.
     documents = (
         state.get("processed_documents")
         or state.get("uploaded_documents") or []
@@ -136,14 +142,19 @@ def get_document_ids(state):
 
 
 def has_uploaded_documents(state):
+    # Check for uploads before choosing a document task.
     return bool(state.get("processed_documents") or state.get("uploaded_documents"))
 
 
 def create_supervisor_node(llm):
 
+    # Classify the request and return the route the graph should follow.
     def supervisor_node(state):
+        # Prefer the current user turn, with history as a fallback.
         user_message = get_user_message(state)
+        # Empty input cannot be classified or searched.
         if not user_message:
+            # Return this branch result to the workflow graph.
             return {
                 "error": "No user message was provided.",
                 "current_agent": "supervisor",
@@ -151,17 +162,25 @@ def create_supervisor_node(llm):
                 "workflow_status": "failed",
             }
 
+        # Check whether the task can use an uploaded document.
         documents_available = has_uploaded_documents(state)
+        # Include earlier turns so short follow-ups can be resolved.
         conversation_history = get_conversation_history(
             state=state, current_user_message=user_message,
         )
 
+        # Log the inputs to help diagnose classification and routing.
         print("\n========== SUPERVISOR DEBUG ==========")
+        # Log progress for troubleshooting.
         print(f"Current user message: {user_message}")
+        # Log progress for troubleshooting.
         print("Previous conversation:")
+        # Log progress for troubleshooting.
         print(conversation_history)
+        # Log progress for troubleshooting.
         print("======================================\n")
 
+        # Ask the model to resolve context and classify the user's request.
         prompt = f"""
 You are the Supervisor Agent of an AI Multi-Agent Research System.
 
@@ -219,7 +238,9 @@ Return ONLY valid JSON:
 }}
 """
 
+        # Parse structured intent so the graph can route the request.
         try:
+            # Request a machine-readable decision from the model.
             response = llm.invoke([
                 SystemMessage(content=(
                     "You are the Supervisor Agent. Use the previous conversation "
@@ -228,14 +249,20 @@ Return ONLY valid JSON:
                 )),
                 HumanMessage(content=prompt),
             ])
+            # Parse the decision and use safe defaults for optional fields.
             decision = parse_decision(extract_response_text(response))
+            # Use ordinary Q&A when the model omits a task type.
             task_type = decision.get("task_type", "normal_qa")
+            # Keep the original question if the model returns no query.
             query = str(decision.get("query") or user_message).strip()
+            # Normalize the requested count before search begins.
             requested_paper_count = normalize_requested_paper_count(
                 decision.get("requested_paper_count", 10)
             )
         except Exception as error:
+            # Log progress for troubleshooting.
             print(f"[SUPERVISOR ERROR] {error}")
+            # Return this branch result to the workflow graph.
             return {
                 "error": f"Supervisor classification failed: {error}",
                 "current_agent": "supervisor",
@@ -243,26 +270,39 @@ Return ONLY valid JSON:
                 "workflow_status": "failed",
             }
 
+        # Replace unsupported task labels before routing.
         allowed_tasks = {
             "normal_qa", "document_qa",
             "academic_research", "document_and_academic",
         }
+        # Fall back to a supported task if the model invents a label.
         if task_type not in allowed_tasks:
+            # Set task_type to the value needed here.
             task_type = "normal_qa"
+        # Document-only tasks require an uploaded file.
         if task_type == "document_qa" and not documents_available:
+            # Set task_type to the value needed here.
             task_type = "normal_qa"
+        # Combined tasks become academic searches when no file is available.
         if task_type == "document_and_academic" and not documents_available:
+            # Set task_type to the value needed here.
             task_type = "academic_research"
 
+        # Select report output for research tasks and answer output otherwise.
         output_mode = (
             "report" if task_type in {"academic_research", "document_and_academic"}
             else "answer"
         )
 
+        # Route short questions to answers and explicit report requests to reports.
         if task_type in {"academic_research", "document_and_academic"}:
+            # Measure the latest request to detect a short follow-up question.
             stripped = user_message.strip()
+            # Save the result of len for the next step.
             word_count = len(stripped.split())
+            # Save the result of stripped.lower for the next step.
             lower = stripped.lower()
+            # Treat short questions as answers unless they clearly request a report.
             is_short_question = (
                 word_count < 15
                 and (
@@ -271,28 +311,43 @@ Return ONLY valid JSON:
                            ["what ", "how ", "why ", "which "])
                 )
             )
+            # Identify common phrases that explicitly request a full report.
             report_keywords = (
                 "report", "write a", "comprehensive", "detailed analysis",
                 "literature review", "survey", "in-depth", "full analysis",
             )
+            # Keep an explicit report request in report mode.
             is_report = any(kw in lower for kw in report_keywords)
+            # Check whether is_report.
             if is_report:
+                # Set output_mode to the value needed here.
                 output_mode = "report"
+            # Avoid generating a report for a brief academic question.
             elif is_short_question:
+                # Set output_mode to the value needed here.
                 output_mode = "answer"
 
+        # Select the first agent based on the classified task.
         if task_type == "normal_qa":
+            # Set next_agent to the value needed here.
             next_agent = "combined_answer"
+        # Check whether task_type in {"document_qa", "document_and_academic"}.
         elif task_type in {"document_qa", "document_and_academic"}:
+            # Set next_agent to the value needed here.
             next_agent = "document_retrieval"
         else:
+            # Set next_agent to the value needed here.
             next_agent = "freshness_agent"
 
-        # Follow-up detection
+        # Reuse papers already selected for follow-up questions.
+        # Load previous paper choices to decide whether discovery can be skipped.
         prior_selected = state.get("selected_papers") or []
+        # Check if those choices already have indexed content.
         prior_ingested = bool(state.get("ingested_paper_chunks"))
+        # Normalize the request for simple intent checks.
         msg_lower = user_message.strip().lower()
 
+        # Detect question wording that may refer to already selected papers.
         is_question = (
             user_message.strip().endswith("?")
             or any(msg_lower.startswith(w) for w in (
@@ -300,16 +355,19 @@ Return ONLY valid JSON:
                 "explain ", "tell me ", "summarize ", "describe ",
             ))
         )
+        # Detect report requests that should start a fresh writing workflow.
         is_report_request = any(kw in msg_lower for kw in (
             "report", "write a", "comprehensive", "literature review",
             "survey", "in-depth", "full analysis", "detailed analysis",
             "research report",
         ))
+        # Detect requests that need a new paper search.
         asks_new_papers = any(kw in msg_lower for kw in (
             "find ", "search ", "fetch ", "get me", "show me", "new papers",
             "more papers", "latest research", "recent papers", "additional papers",
         ))
 
+        # Reuse indexed papers only for ordinary follow-up questions.
         if (
             prior_selected
             and prior_ingested
@@ -317,8 +375,11 @@ Return ONLY valid JSON:
             and not is_report_request
             and not asks_new_papers
         ):
+            # Record the shortcut for troubleshooting.
             print("\n========== SUPERVISOR FOLLOW-UP DETECTED ==========")
+            # Log progress for troubleshooting.
             print(f"Prior papers: {len(prior_selected)}")
+            # Route the follow-up directly to retrieval over existing papers.
             return {
                 "user_message": user_message,
                 "query": query,
@@ -332,15 +393,24 @@ Return ONLY valid JSON:
                 "error": "",
             }
 
+        # Log the final route to make supervisor decisions visible.
         print("\n========== SUPERVISOR DECISION ==========")
+        # Log progress for troubleshooting.
         print(f"Task type: {task_type}")
+        # Log progress for troubleshooting.
         print(f"Original user message: {user_message}")
+        # Log progress for troubleshooting.
         print(f"Resolved query: {query}")
+        # Log progress for troubleshooting.
         print(f"Requested paper count: {requested_paper_count}")
+        # Log progress for troubleshooting.
         print(f"Output mode: {output_mode}")
+        # Log progress for troubleshooting.
         print(f"Next agent: {next_agent}")
+        # Log progress for troubleshooting.
         print("=========================================\n")
 
+        # Return the values needed by downstream nodes and routing edges.
         return {
             "user_message": user_message,
             "query": query,
@@ -358,17 +428,24 @@ Return ONLY valid JSON:
 
 
 def route_from_supervisor(state):
+    # Use the supervisor's decision to choose the next agent.
     return state.get("next_agent", END)
 
 
 def create_document_retrieval_node(llm):
 
+    # Keep document search separate from paper discovery.
     def document_retrieval_node(state):
+        # Mark the start of document-specific processing.
         print("\n========== DOCUMENT RETRIEVAL STARTED ==========")
+        # Use the resolved query, falling back to the latest user wording.
         query = (state.get("query") or state.get("user_message") or "").strip()
+        # Keep the original task to determine where results should go next.
         task_type = state.get("task_type", "document_qa")
 
+        # An empty query cannot find relevant document text.
         if not query:
+            # Return this branch result to the workflow graph.
             return {
                 "uploaded_document_text": "",
                 "error": "Document retrieval received empty query.",
@@ -380,17 +457,24 @@ def create_document_retrieval_node(llm):
                 "workflow_status": "document_retrieval_failed",
             }
 
+        # Restrict the search to this conversation's uploaded files.
         document_ids = get_document_ids(state)
 
+        # Return retrieval errors so the caller can show what failed.
         try:
+            # Search the uploaded-document index for relevant passages.
             result = search_uploaded_documents.invoke({
                 "query": query,
                 "document_ids": document_ids or None,
             })
+            # Convert the tool result to the text consumed by later agents.
             document_text = str(result or "").strip()
         except Exception as error:
+            # Log the failure before returning an explicit failed state.
             print(f"Document retrieval failed: {error}")
+            # Treat empty and no-match responses as unavailable evidence.
             document_text = ""
+            # Return this branch result to the workflow graph.
             return {
                 "uploaded_document_text": "",
                 "error": f"Document retrieval failed: {error}",
@@ -402,15 +486,20 @@ def create_document_retrieval_node(llm):
                 "workflow_status": "document_retrieval_failed",
             }
 
+        # Ignore the tool's no-match message as if it were source evidence.
         if (
             not document_text
             or "no relevant uploaded document content found" in document_text.lower()
         ):
+            # Set document_text to the value needed here.
             document_text = ""
 
+        # Preserve the input query unless combined research can benefit from refinement.
         updated_query = query
 
+        # Use document context to refine academic searches only for combined tasks.
         if task_type == "document_and_academic" and document_text:
+            # Ask for search terms based on the document without answering the question.
             refinement_prompt = f"""
 Refine this academic search query using the document evidence.
 
@@ -425,27 +514,39 @@ Rules:
 - Do not answer the research question.
 - Return only the refined search query.
 """
+            # Handle failures from the following operation.
             try:
+                # Generate a refined academic query using the uploaded evidence.
                 response = llm.invoke([
                     SystemMessage(content="Refine academic queries. Return only the query."),
                     HumanMessage(content=refinement_prompt),
                 ])
+                # Keep the refined query only when the model returns usable text.
                 refined = extract_response_text(response).strip()
+                # Check whether refined.
                 if refined:
+                    # Prepare updated_query for the next workflow step.
                     updated_query = refined
             except Exception as error:
+                # Preserve the user's query if refinement fails.
                 print(f"Query refinement failed: {error}")
+                # Prepare updated_query for the next workflow step.
                 updated_query = query
 
+        # Send combined tasks to paper discovery and document-only tasks to answering.
         next_agent = (
             "freshness_agent" if task_type == "document_and_academic"
             else "combined_answer"
         )
 
+        # Log whether evidence was found and where the workflow will continue.
         print(f"Document evidence retrieved: {bool(document_text)}")
+        # Log progress for troubleshooting.
         print(f"Academic query prepared: {updated_query}")
+        # Log progress for troubleshooting.
         print("========== DOCUMENT RETRIEVAL FINISHED ==========\n")
 
+        # Return document evidence and the next route to the graph.
         return {
             "uploaded_document_text": document_text,
             "query": updated_query,
@@ -461,32 +562,50 @@ Rules:
 
 def create_combined_answer_node(llm):
 
+    # Answer questions directly or send report evidence to the writer.
     def combined_answer_node(state):
+        # Mark the start of final answer preparation.
         print("\n========== COMBINED ANSWER NODE ==========")
 
+        # Read document evidence, academic text, and individual chunks from state.
         document_evidence = str(state.get("uploaded_document_text", "")).strip()
+        # Save the result of operation.strip for the next step.
         academic_evidence = str(state.get("retrieved_context", "")).strip()
+        # Calculate academic_chunks from the current values.
         academic_chunks = state.get("retrieved_chunks", []) or []
 
+        # Rebuild academic context from chunks if no combined text was stored.
         if not academic_evidence and academic_chunks:
+            # Save the result of operation.join for the next step.
             academic_evidence = "\n\n".join(
                 str(c.get("content", "")).strip()
                 for c in academic_chunks
                 if isinstance(c, dict) and c.get("content")
             )
 
+        # Keep source types labeled so the model does not mix their authority.
         combined_parts = []
+        # Add uploaded evidence only when retrieval found some.
         if document_evidence:
+            # Perform the operation needed at this workflow step.
             combined_parts.append("UPLOADED DOCUMENT EVIDENCE:\n" + document_evidence)
+        # Add academic evidence only when retrieval found some.
         if academic_evidence:
+            # Perform the operation needed at this workflow step.
             combined_parts.append("ACADEMIC RESEARCH EVIDENCE:\n" + academic_evidence)
+        # Join the available sources into one prompt context.
         combined_context = "\n\n".join(combined_parts)
 
+        # Read the requested output style and classified task.
         output_mode = state.get("output_mode", "answer")
+        # Read 'task_type' from workflow state.
         task_type = state.get("task_type", "normal_qa")
 
+        # Do not generate a report without academic evidence.
         if output_mode == "report":
+            # Stop report generation when no academic sources are available.
             if not academic_evidence.strip():
+                # Return an error because report generation needs academic sources.
                 return {
                     "combined_evidence_context": combined_context,
                     "error": "No academic evidence for report generation.",
@@ -497,6 +616,7 @@ def create_combined_answer_node(llm):
                         content="No academic evidence available to generate a report."
                     )],
                 }
+            # Pass the evidence to the writer to draft the report.
             return {
                 "combined_evidence_context": combined_context,
                 "source_evidence_chunks": academic_chunks,
@@ -506,11 +626,14 @@ def create_combined_answer_node(llm):
                 "error": "",
             }
 
+        # Tell the user when their document has no relevant information.
         if task_type == "document_qa" and not document_evidence:
+            # Prepare a clear response instead of answering from unrelated knowledge.
             msg = (
                 "I could not find relevant information in the "
                 "uploaded document for this question."
             )
+            # End the workflow because document-only requests need document evidence.
             return {
                 "answer": msg,
                 "combined_evidence_context": "",
@@ -521,12 +644,15 @@ def create_combined_answer_node(llm):
                 "messages": [AIMessage(content=msg)],
             }
 
+        # Recover the user's question for the answer-generation prompt.
         user_query = (
             state.get("user_message") or state.get("original_query")
             or state.get("query") or ""
         ).strip()
 
+        # Ground the response in retrieved sources when any are available.
         if combined_context:
+            # Prepare answer_prompt for the next workflow step.
             answer_prompt = f"""
 Answer the user's question using the evidence below.
 
@@ -544,6 +670,7 @@ RULES:
 5. Provide a clear, direct, well-organized answer.
 """
         else:
+            # Allow general knowledge answers when no retrieval evidence exists.
             answer_prompt = f"""
 Answer the user's question using your knowledge.
 
@@ -553,7 +680,9 @@ USER QUESTION:
 No retrieval evidence was provided. Answer accurately.
 """
 
+        # Return generation errors instead of an empty answer.
         try:
+            # Ask the model to answer using the available evidence or its general knowledge.
             response = llm.invoke([
                 SystemMessage(content=(
                     "You are the CombinedAnswer component. "
@@ -561,12 +690,18 @@ No retrieval evidence was provided. Answer accurately.
                 )),
                 HumanMessage(content=answer_prompt),
             ])
+            # Normalize the model response to user-facing text.
             answer = extract_response_text(response).strip()
+            # Log the response size without printing its potentially sensitive content.
             print(f"[COMBINED_ANSWER] LLM returned {len(answer)} chars")
+            # Treat an empty model reply as a generation failure.
             if not answer:
+                # Stop when the current result cannot be used.
                 raise ValueError("LLM returned empty answer.")
         except Exception as error:
+            # Return the error so the caller can explain why answering failed.
             print(f"[COMBINED_ANSWER ERROR] {error}")
+            # Return this branch result to the workflow graph.
             return {
                 "combined_evidence_context": combined_context,
                 "error": f"Answer generation failed: {error}",
@@ -578,6 +713,7 @@ No retrieval evidence was provided. Answer accurately.
                 )],
             }
 
+        # Return this branch result to the workflow graph.
         return {
             "answer": answer,
             "combined_evidence_context": combined_context,

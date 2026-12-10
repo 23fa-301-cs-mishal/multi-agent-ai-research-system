@@ -4,13 +4,13 @@ from pathlib import Path
 from typing import List, Optional
 import uuid
 
-from Database import save_memory, search_memory
-from Search import search_research_papers
-from scraper import download_and_extract_pdf
-from Rag import retrieve_from_rag
-from query_expansion import get_current_thread_id
+from database.Database import Database
+from Tools.Search import search_research_papers
+from Tools.scraper import download_and_extract_pdf
+from Tools.Rag import retrieve_from_rag
+from Tools.query_expansion import get_current_thread_id
 
-from academic_rag import (
+from Tools.academic_rag import (
     add_academic_papers_to_rag,
     retrieve_from_academic_rag,
     get_academic_rag_statistics,
@@ -144,10 +144,16 @@ def scrape_selected_papers(papers: list[dict]) -> dict:
 def selected_url_retriever(
     query: str, selected_urls: list[str], thread_id: str = ""
 ) -> str:
-    """Retrieve academic chunks only from URLs selected by the user."""
+    """Retrieve academic chunks only from URLs selected by the user.
+
+    K (final) and candidate_k (ANN + BM25) are auto-computed inside
+    academic_rag from the number of selected papers that actually have
+    stored chunks and their combined chunk count.
+    """
     return retrieve_from_selected_urls(
-        query=query, selected_urls=selected_urls,
-        thread_id=thread_id, k=15, candidate_k=70,
+        query=query,
+        selected_urls=selected_urls,
+        thread_id=thread_id,
     )
 
 
@@ -308,7 +314,7 @@ def citation_maker(papers: list[dict]) -> str:
 @tool
 def remember_this(memory: str) -> str:
     """Save an important user preference or fact into long-term memory."""
-    return save_memory(
+    return Database.save_memory(
         thread_id=get_current_thread_id(), memory=memory
     )
 
@@ -316,7 +322,7 @@ def remember_this(memory: str) -> str:
 @tool
 def recall_memory(query: str) -> str:
     """Recall long-term memories about the user."""
-    return search_memory(
+    return Database.search_memory(
         thread_id=get_current_thread_id(), query=query
     )
 

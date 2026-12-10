@@ -1,24 +1,25 @@
 import re
 from typing import Any
 
-import academic_rag
+import Tools.academic_rag as academic_rag
 
 from langchain_core.messages import AIMessage
 
-from agent_tools import (
+from Tools.agent_tools import (
     selected_url_retriever,
-    academic_research_rag,
     academic_rag_statistics,
 )
 
-from query_expansion import reset_query_expansion_count
+from Tools.query_expansion import reset_query_expansion_count
 
 
 def get_metadata(paper):
+    # Handle both wrapped and flat paper records.
     return paper.get("metadata") or paper
 
 
 def normalize_doi(doi):
+    # Normalize DOI values so records can be matched.
     if not doi:
         return ""
     doi = str(doi).strip().lower()
@@ -33,6 +34,7 @@ def normalize_doi(doi):
 
 
 def get_paper_identity(metadata):
+    # Use stable IDs to avoid duplicates when titles differ.
     openalex_id = metadata.get("openalex_id")
     if openalex_id:
         return f"openalex:{str(openalex_id).strip().lower()}"
@@ -46,6 +48,7 @@ def get_paper_identity(metadata):
 
 
 def build_original_metadata_map(state):
+    # Keep search metadata when retrieval results only include IDs.
     metadata_map = {}
     papers = (
         (state.get("selected_papers") or [])
@@ -70,6 +73,7 @@ def build_original_metadata_map(state):
 
 
 def get_original_metadata(paper_statistics, metadata_map):
+    # Try multiple IDs because stored records may omit some fields.
     paper_id = str(paper_statistics.get("paper_id") or "")
     if paper_id in metadata_map:
         return dict(metadata_map[paper_id])
@@ -84,24 +88,8 @@ def get_original_metadata(paper_statistics, metadata_map):
     return {}
 
 
-def user_selected_all_papers(state):
-    all_papers = state.get("research_papers", []) or []
-    selected_papers = state.get("selected_papers", []) or []
-    if not all_papers or not selected_papers:
-        return False
-    if len(selected_papers) != len(all_papers):
-        return False
-    all_identities = {get_paper_identity(get_metadata(p)) for p in all_papers}
-    selected_identities = {get_paper_identity(get_metadata(p)) for p in selected_papers}
-    all_identities.discard("")
-    selected_identities.discard("")
-    return (
-        all_identities == selected_identities
-        and len(selected_identities) == len(selected_papers)
-    )
-
-
 def get_selected_extraction_urls(state):
+    # Search only papers the user selected.
     processed_papers = state.get("processed_papers", []) or []
     urls = []
     for paper in processed_papers:
@@ -115,6 +103,7 @@ def get_selected_extraction_urls(state):
 
 
 def get_current_retrieval_data(query, thread_id):
+    # Ignore old statistics to keep concurrent conversations separate.
     statistics = academic_rag.CURRENT_RETRIEVAL_STATISTICS
     if not isinstance(statistics, dict):
         return {}
@@ -127,6 +116,7 @@ def get_current_retrieval_data(query, thread_id):
 
 
 def build_retrieved_papers(paper_statistics, metadata_map):
+    # Keep paper details and retrieval scores together for citations.
     retrieved_papers = []
     for paper in paper_statistics:
         original_metadata = get_original_metadata(paper, metadata_map)
@@ -151,6 +141,7 @@ def build_retrieved_papers(paper_statistics, metadata_map):
 
 
 def build_retrieved_chunks(chunk_statistics, retrieved_papers, thread_id):
+    # Keep each chunk linked to its paper and conversation.
     papers_by_id = {
         str(paper.get("paper_id")): paper
         for paper in retrieved_papers if paper.get("paper_id")
@@ -176,6 +167,7 @@ def build_retrieved_chunks(chunk_statistics, retrieved_papers, thread_id):
 
 
 def calculate_research_metrics(papers, chunks):
+    # Calculate quality metrics even when some source scores are missing.
     total_papers = len(papers)
     total_chunks = len(chunks)
     paper_scores = []
@@ -223,6 +215,7 @@ def calculate_research_metrics(papers, chunks):
 
 
 def parse_collection_statistics(report):
+    # Read collection totals when the statistics report includes them.
     result = {
         "total_stored_chunks": None,
         "total_unique_stored_papers": None,
@@ -249,6 +242,7 @@ def parse_collection_statistics(report):
 
 
 def expand_query_for_retrieval(query_expansion, original_query, previous_queries):
+    # Use an expanded query when available; otherwise keep the user's query.
     try:
         reset_query_expansion_count()
     except Exception:
@@ -285,15 +279,21 @@ def expand_query_for_retrieval(query_expansion, original_query, previous_queries
 
 def create_retriever_node(llm, query_expansion):
 
+    # Return status for the graph to choose the next step.
     def retriever_agent_node(state):
+        # Find the active question from the fields available in workflow state.
         original_query = (
             state.get("query") or state.get("original_query")
             or state.get("user_message") or ""
         ).strip()
+        # Read conversation identity so statistics are tied to the correct request.
         thread_id = str(state.get("thread_id") or "")
+        # Read the expected output style to choose strict or fallback behavior.
         output_mode = state.get("output_mode", "answer")
 
+        # An empty query cannot produce useful results.
         if not original_query:
+            # Return a failure state without calling retrieval tools.
             return {
                 "workflow_status": "retrieval_failed",
                 "error": "Research query is missing.",
@@ -303,10 +303,14 @@ def create_retriever_node(llm, query_expansion):
                 ))],
             }
 
+        # Load the papers the user approved for this search.
         selected_papers = state.get("selected_papers", []) or []
 
+        # Reports need selected sources; short answers can use general knowledge.
         if not selected_papers:
+            # Request paper selection when a report has no approved sources.
             if output_mode == "report":
+                # Send ordinary questions to answer generation without academic retrieval.
                 return {
                     "workflow_status": "retrieval_failed",
                     "error": "No papers have been selected for report generation.",
@@ -316,6 +320,7 @@ def create_retriever_node(llm, query_expansion):
                         "generate a report."
                     ))],
                 }
+            # Report a missing query so the graph can ask for usable input.
             return {
                 "workflow_status": "retrieval_fallback",
                 "next_agent": "combined_answer",
@@ -324,54 +329,64 @@ def create_retriever_node(llm, query_expansion):
                 ))],
             }
 
-        all_selected = user_selected_all_papers(state)
+        # Search only selected papers so citations match the user's choice.
+        # Identify extraction links that belong to the selected papers.
+        retrieval_mode = "selected_papers_only"
+        # Get selected_urls from get_selected_extraction_urls().
+        selected_urls = get_selected_extraction_urls(state)
+        # Ask for more usable paper links if the selected set cannot be searched.
+        if not selected_urls:
+            # Ask for more selected papers when a report has no source list.
+            return {
+                "workflow_status": "retrieval_failed",
+                "error": "No extraction PDF URLs available.",
+                "next_agent": "freshness_selection",
+                "messages": [AIMessage(content=(
+                    "I couldn't retrieve from your selected papers "
+                    "because their extraction URLs are unavailable."
+                ))],
+            }
+        # Use the selected-URL tool to keep retrieval within the approved sources.
+        retrieval_tool = selected_url_retriever
 
-        if all_selected:
-            retrieval_mode = "all_academic_papers"
-            retrieval_tool = academic_research_rag
-        else:
-            retrieval_mode = "selected_papers_only"
-            selected_urls = get_selected_extraction_urls(state)
-            if not selected_urls:
-                return {
-                    "workflow_status": "retrieval_failed",
-                    "error": "No extraction PDF URLs available.",
-                    "next_agent": "freshness_selection",
-                    "messages": [AIMessage(content=(
-                        "I couldn't retrieve from your selected papers "
-                        "because their extraction URLs are unavailable."
-                    ))],
-                }
-            retrieval_tool = selected_url_retriever
-
+        # Load previous query variants to avoid redundant expansion.
         previous_queries = list(state.get("search_queries") or [])
+        # Expand the question before searching when a useful variant is available.
         retrieval_query, expansion_ok = expand_query_for_retrieval(
             query_expansion=query_expansion,
             original_query=original_query,
             previous_queries=previous_queries,
         )
 
+        # Log the query that will be sent to retrieval.
         if expansion_ok and retrieval_query.strip() != original_query.strip():
+            # Show the original topic before query expansion.
             print(f"[QUERY EXPANSION] original: {original_query!r}")
+            # Show the expanded topic that will be searched.
             print(f"[QUERY EXPANSION] expanded: {retrieval_query!r}")
         else:
+            # Explain that retrieval will use the unchanged user query.
             print(f"[QUERY EXPANSION] skipped — using original: {original_query!r}")
+            # Keep the original query when expansion did not help.
             retrieval_query = original_query
 
-        if all_selected:
-            retrieval_args = {"query": retrieval_query, "thread_id": thread_id}
-        else:
-            retrieval_args = {
-                "query": retrieval_query,
-                "selected_urls": selected_urls,
-                "thread_id": thread_id,
-            }
+        # Bundle search parameters with the current conversation identity.
+        retrieval_args = {
+            "query": retrieval_query,
+            "selected_urls": selected_urls,
+            "thread_id": thread_id,
+        }
 
+        # Preserve failures so the user can choose other papers.
         try:
+            # Search the selected papers for relevant chunks.
             retrieval_result = retrieval_tool.invoke(retrieval_args)
+            # Normalize unusual tool output before storing it as context.
             if not isinstance(retrieval_result, str):
+                # Convert non-text tool output before storing the context.
                 retrieval_result = str(retrieval_result)
         except Exception as exc:
+            # Return tool errors as workflow state rather than hiding them.
             return {
                 "workflow_status": "retrieval_failed",
                 "error": str(exc),
@@ -381,31 +396,48 @@ def create_retriever_node(llm, query_expansion):
                 ))],
             }
 
+        # Fetch collection statistics for reporting and evaluation.
         try:
+            # Fetch collection statistics for the retrieval summary.
             statistics_report = academic_rag_statistics.invoke(
                 {"thread_id": thread_id}
             )
+            # Convert statistics output to text for later parsing.
             statistics_report = str(statistics_report)
         except Exception as exc:
+            # Keep retrieval usable even if optional statistics are unavailable.
             statistics_report = f"Statistics failed: {exc}"
 
+        # Load per-thread retrieval details only when they match this query.
         retrieval_statistics = get_current_retrieval_data(
             query=retrieval_query, thread_id=thread_id
         )
 
+        # Log search parameters and the number of returned chunks.
         print("\n========== ACADEMIC RETRIEVAL DEBUG ==========")
+        # Record the query as originally asked.
         print("[ORIGINAL QUERY]:", repr(original_query))
+        # Record the final query sent to retrieval.
         print("[RETRIEVAL QUERY]:", repr(retrieval_query))
+        # Identify the conversation whose retrieval data is being inspected.
         print("[THREAD ID]:", repr(thread_id))
+        # Confirm that search was limited to user-selected papers.
         print("[RETRIEVAL MODE]:", retrieval_mode)
+        # Show how many chunks are available for answer construction.
         print("[CHUNK STATISTICS COUNT]:", len(retrieval_statistics.get("chunks", [])))
+        # Close the retrieval debug block.
         print("==============================================\n")
 
+        # Separate chunk and paper records for metadata enrichment.
         chunk_statistics = retrieval_statistics.get("chunks", [])
+        # Load paper-level scores for metadata enrichment.
         paper_statistics = retrieval_statistics.get("papers", [])
 
+        # Reports need enough evidence; short answers may fall back to general knowledge.
         if not chunk_statistics:
+            # Return an insufficient-evidence state so reports can request more papers.
             if output_mode == "report":
+                # Fall back to a general answer when an ordinary question has no chunks.
                 return {
                     "query": retrieval_query,
                     "retrieval_query": retrieval_query,
@@ -426,6 +458,7 @@ def create_retriever_node(llm, query_expansion):
                         "additional papers."
                     ))],
                 }
+            # Let reports request more evidence when no chunks were retrieved.
             return {
                 "query": retrieval_query,
                 "retrieval_query": retrieval_query,
@@ -446,20 +479,26 @@ def create_retriever_node(llm, query_expansion):
                 ))],
             }
 
+        # Restore full paper metadata for sources present in retrieval statistics.
         metadata_map = build_original_metadata_map(state)
+        # Combine paper scores with their original search metadata.
         retrieved_papers = build_retrieved_papers(
             paper_statistics=paper_statistics, metadata_map=metadata_map,
         )
+        # Attach paper details to each retrieved chunk for citations and traceability.
         retrieved_chunks = build_retrieved_chunks(
             chunk_statistics=chunk_statistics,
             retrieved_papers=retrieved_papers,
             thread_id=thread_id,
         )
+        # Calculate retrieval quality values used by the report critic.
         research_metrics = calculate_research_metrics(
             papers=retrieved_papers, chunks=chunk_statistics,
         )
+        # Read any saved collection totals for the final statistics.
         collection_statistics = parse_collection_statistics(statistics_report)
 
+        # Combine query details, source records, and quality metrics in workflow state.
         academic_statistics = {
             "query": retrieval_query,
             "original_query": original_query,
@@ -476,6 +515,7 @@ def create_retriever_node(llm, query_expansion):
             "statistics_report": statistics_report,
         }
 
+        # Prepare a short status message for the user.
         summary = (
             "### Academic Retrieval Completed\n\n"
             f"- Retrieval mode: {retrieval_mode}\n"
@@ -485,11 +525,16 @@ def create_retriever_node(llm, query_expansion):
             f"- Report quality: {research_metrics['quality_score']:.2f}/10\n"
         )
 
+        # Log completion and result sizes for troubleshooting.
         print("\n[RETRIEVER FINAL STATUS]: retrieval_complete")
+        # Show which agent will receive the retrieval result.
         print("[RETRIEVER NEXT AGENT]: combined_answer")
+        # Report how many papers contributed evidence.
         print("[RETRIEVED PAPERS]:", len(retrieved_papers))
+        # Report how many evidence chunks were retrieved.
         print("[RETRIEVED CHUNKS]:", len(retrieved_chunks))
 
+        # Return retrieved text, source metadata, and scores to the next agent.
         return {
             "query": retrieval_query,
             "retrieval_query": retrieval_query,

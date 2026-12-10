@@ -15,38 +15,88 @@ from langchain_community.retrievers import BM25Retriever
 
 from sentence_transformers import CrossEncoder
 
-
 BASE_DIR = Path(__file__).resolve().parent
 ACADEMIC_DB_PATH = BASE_DIR / "academic_chroma_db"
 ACADEMIC_DB_PATH.mkdir(parents=True, exist_ok=True)
 ACADEMIC_COLLECTION_NAME = "academic_research_docs"
+# ---------------------------------------------------------------------
+# Dynamic retrieval budget.
+#
+# final_k  : how many chunks the writer receives AFTER full reranking.
+#             Grows with the number of selected papers so each paper
+#             can contribute ~FINAL_K_PER_URL chunks.
+#
+# candidate_k :tells how many chunks enter ANN and BM25. This is set to the
+#                FULL pool of chunks for the selected URLs so NOTHING
+#                is cut down before cross-encoder reranking. A hard
+#                safety cap protects against pathological collections.
+# ---------------------------------------------------------------------
+
+# This is the smallest possible number of chunks the writer can get 
+FINAL_K_MIN = 15
+# FINAL_K_PER_URL is the bucket-size multiplier. final_k = num_urls * 10 so selecting more papers makes the total output bucket bigger 
+# example 3 papers means 30 slots it only decides how big the bucket is.
+FINAL_K_PER_URL = 10
+# This is the biggest possible number of chunks the writer can get 
+FINAL_K_MAX = 120
+#this is the safety net for the reranking step. it lets the reranker look at every chunk so it can pick the best.
+# But if 100 papers with 15000 chunks  reranker would take minutes or crash the machine. So we cap the reranking pool at 5000 chunks.
+CANDIDATE_K_HARD_CAP = 8000
 
 
+
+def compute_dynamic_retrieval_budget(num_urls: int, total_chunks: int):
+    """Return (final_k, candidate_k) for the hybrid retriever."""
+    #if no chunks or no URLs we have nothing to do so return 0
+    if total_chunks <= 0 or num_urls <= 0:
+        return 0, 0
+
+    # final_k is the total number of chunks the writer will receive. it grows with the number of selected papers
+    # The max() with FINAL_K_MIN ensures the bucket never drops below  15 even for a single paper
+    final_k = max(FINAL_K_MIN, num_urls * FINAL_K_PER_URL)
+    # we cap the bucket from the top. Two limits:
+#   1. FINAL_K_MAX so big selections don't blow the llm context window 
+#   2. total_chunks  as user can't retrieve more chunks than actually exist.
+    final_k = min(final_k, FINAL_K_MAX, total_chunks)
+
+    #this is the enitre chunk pool for the selected URLs. Nothing is cut before the cross-encoder sees it. The
+    # hard cap exists only as an slowdown safety net for very large collections.
+    candidate_k = min(total_chunks, CANDIDATE_K_HARD_CAP)
+
+    return final_k, candidate_k
+
+# Instantiate the bi-encoder. all-MiniLM-L6-v2 it is fast ,has 384-dim embeddings, 
 embedding_model = HuggingFaceEmbeddings(
     model_name="sentence-transformers/all-MiniLM-L6-v2",
+     # forcing cpu makes the module deterministic across machines
     model_kwargs={"device": "cpu"},
+    # makes the embedding model output unit-length vectors.
+    # we have set  Chroma  to "cosine"  here both sides agree as cosine on unit vectors = dot product.
     encode_kwargs={"normalize_embeddings": True}
 )
-
+# Open the database if the folder already has data we connect to it. while If its empty chroma makes a new empty collection.
 academic_vectorstore = Chroma(
     collection_name=ACADEMIC_COLLECTION_NAME,
     embedding_function=embedding_model,
     persist_directory=str(ACADEMIC_DB_PATH),
+      #tell chroma to use cosine distance. If we didn't set this,chroma will use L2 (straight-line distance),
     collection_metadata={"hnsw:space": "cosine"}
 )
-
+# The reranker model. It takes (query, chunk) pairs and gives a score. ms-marco-MiniLM-L-6-v2 is a small model trained on MS MARCO
+#  it fits our use case where queries are short and our chunks are 900 chars.
 cross_encoder = CrossEncoder(
     "cross-encoder/ms-marco-MiniLM-L-6-v2"
 )
 
+# this is here we store retrieval stats after each query. The retriever writes here, and the stats reporter reads it back later without
+# re-running the whole pipeline. Keyed by thread_id so two users don't overwrite each other's stats.
 CURRENT_RETRIEVAL_STATISTICS = {}
-
-
 def save_retrieval_statistics(thread_id: str, statistics: dict):
     key = thread_id or "default"
+     # Replace the old stats completely. We don't merge, because stats are a snapshot of the latest query
     CURRENT_RETRIEVAL_STATISTICS[key] = statistics
 
-
+# The text splitter 900 chars is about 150-200 words
 text_splitter = RecursiveCharacterTextSplitter(
     chunk_size=900,
     chunk_overlap=150
@@ -54,15 +104,20 @@ text_splitter = RecursiveCharacterTextSplitter(
 
 
 def normalize_doi(doi):
+    # if it's empty return None 
     if not doi:
         return None
+    #else cnvert into string and lowercase it and remove extra spaces
     doi = str(doi).strip().lower()
+     # Loop through all the messy prefixes scrapers might attach. 
+    # We strip these so we don't end up storing "https://doi.org/11.112" and "11.112" as two separate duplicate papers.
     for prefix in (
         "https://doi.org/", "http://doi.org/",
         "https://dx.doi.org/", "http://dx.doi.org/", "doi:"
     ):
         if doi.startswith(prefix):
             doi = doi[len(prefix):]
+      # Final cleanup: remove any trailing spaces or slashes.       
     doi = doi.strip().rstrip("/")
     return doi or None
 
@@ -454,8 +509,15 @@ Content:
 
 def retrieve_from_selected_urls(
     query: str, selected_urls: list[str], thread_id: str = "",
-    k: int = 15, candidate_k: int = 70
+    k: int | None = None, candidate_k: int | None = None
 ) -> str:
+    """Retrieve from a user-supplied subset of URLs.
+
+    When k / candidate_k are None, they are auto-computed:
+      - final_k  scales with the number of selected papers
+      - candidate_k equals the FULL chunk pool for the selected URLs
+        so nothing is cut before cross-encoder reranking.
+    """
     save_retrieval_statistics(thread_id, {})
     if not selected_urls:
         return "No selected URLs were provided."
@@ -494,9 +556,42 @@ def retrieve_from_selected_urls(
     if not matched_source_urls:
         return "No matching source URLs found in the stored metadata."
 
+    # Count distinct URLs that actually have chunks, and the total
+    # number of chunks across those URLs. This is what feeds the
+    # dynamic budget.
+    unique_urls = set()
+    for doc in all_documents:
+        u = str(
+            doc.metadata.get("source_url")
+            or doc.metadata.get("extraction_pdf_url") or ""
+        ).strip().rstrip("/")
+        if u:
+            unique_urls.add(u)
+    num_urls = len(unique_urls)
+    total_chunks = len(all_documents)
+
+    auto_k, auto_candidate_k = compute_dynamic_retrieval_budget(
+        num_urls=num_urls, total_chunks=total_chunks
+    )
+    final_k = int(k) if k else auto_k
+    candidate_k_final = int(candidate_k) if candidate_k else auto_candidate_k
+
+    print("\n" + "=" * 65)
+    print("SELECTED-URL RETRIEVAL")
+    print("=" * 65)
+    print(
+        f"[DYNAMIC BUDGET] urls_with_chunks={num_urls}  "
+        f"total_chunks={total_chunks}  "
+        f"final_k={final_k}  candidate_k={candidate_k_final}"
+    )
+
+    # ANN: pull as many candidates as the pool has (capped only by
+    # the safety limit). This guarantees the cross-encoder sees every
+    # chunk for the selected URLs, not just the top candidate_k_final.
+    n_ann = min(candidate_k_final, total_chunks)
     vector_results = academic_vectorstore._collection.query(
         query_texts=[query],
-        n_results=min(candidate_k, len(all_documents)),
+        n_results=n_ann,
         where={"source_url": {"$in": matched_source_urls}},
         include=["documents", "metadatas", "distances"],
     )
@@ -513,25 +608,33 @@ def retrieve_from_selected_urls(
     ]
     ann_count = len(vector_documents)
 
+    # BM25: full pool.
     bm25_retriever = BM25Retriever.from_documents(all_documents)
-    bm25_retriever.k = min(candidate_k, len(all_documents))
+    bm25_retriever.k = min(candidate_k_final, total_chunks)
     bm25_documents = bm25_retriever.invoke(query)
     bm25_count = len(bm25_documents)
+
+    print(f"ANN retrieved: {ann_count}")
+    print(f"BM25 retrieved: {bm25_count}")
 
     fused_documents = reciprocal_rank_fusion(
         [vector_documents, bm25_documents]
     )
     rrf_count = len(fused_documents)
+    print(f"After RRF: {rrf_count}")
+
     if not fused_documents:
         return "No relevant chunks were retrieved for the selected URLs."
 
+    # Cross-encode every fused candidate, THEN truncate to final_k.
     pairs = [(query, d.page_content) for d in fused_documents]
     rerank_scores = cross_encoder.predict(pairs)
     ranked_results = sorted(
         zip(rerank_scores, fused_documents),
         key=lambda item: float(item[0]), reverse=True
     )
-    final_results = ranked_results[:k]
+    final_results = ranked_results[:final_k]
+    print(f"Final retrieved chunks (post-rerank): {len(final_results)}")
 
     chunk_statistics = []
     paper_statistics = {}
@@ -586,6 +689,10 @@ def retrieve_from_selected_urls(
         "bm25_count": bm25_count,
         "rrf_count": rrf_count,
         "final_count": len(final_results),
+        "k_final": final_k,
+        "candidate_k": candidate_k_final,
+        "num_urls": num_urls,
+        "total_chunks_for_urls": total_chunks,
         "chunks": chunk_statistics,
         "papers": list(paper_statistics.values()),
     })
@@ -693,6 +800,22 @@ def get_academic_rag_statistics(thread_id: str = "") -> str:
     report.append("=" * 65)
     report.append("          ACADEMIC RAG STATISTICS REPORT")
     report.append("=" * 65)
+
+    if "k_final" in stats or "candidate_k" in stats:
+        report.append("\nDYNAMIC RETRIEVAL BUDGET")
+        report.append("-" * 65)
+        report.append(
+            f"Selected URLs With Chunks: {stats.get('num_urls', 'N/A')}"
+        )
+        report.append(
+            f"Total Chunks For Selected URLs: "
+            f"{stats.get('total_chunks_for_urls', 'N/A')}"
+        )
+        report.append(f"Final K: {stats.get('k_final', 'N/A')}")
+        report.append(
+            f"Candidate K (ANN/BM25): {stats.get('candidate_k', 'N/A')}"
+        )
+
     report.append("\nRETRIEVAL PIPELINE")
     report.append("-" * 65)
     report.append(f"BM25 Retrieved Count: {stats['bm25_count']}")
