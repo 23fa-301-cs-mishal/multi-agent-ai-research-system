@@ -15,10 +15,10 @@ from langchain_community.retrievers import BM25Retriever
 
 from sentence_transformers import CrossEncoder
 
-BASE_DIR = Path(__file__).resolve().parent
-ACADEMIC_DB_PATH = BASE_DIR / "academic_chroma_db"
-ACADEMIC_DB_PATH.mkdir(parents=True, exist_ok=True)
-ACADEMIC_COLLECTION_NAME = "academic_research_docs"
+BASE_DIR = Path(__file__).resolve().parent    # Folder of this file
+ACADEMIC_DB_PATH = BASE_DIR / "academic_chroma_db" # Where Chroma saves data
+ACADEMIC_DB_PATH.mkdir(parents=True, exist_ok=True)# Create folder if missing
+ACADEMIC_COLLECTION_NAME = "academic_research_docs" # Collection name
 # ---------------------------------------------------------------------
 # Dynamic retrieval budget.
 #
@@ -66,44 +66,76 @@ def compute_dynamic_retrieval_budget(num_urls: int, total_chunks: int):
     return final_k, candidate_k
 
 # Instantiate the bi-encoder. all-MiniLM-L6-v2 it is fast ,has 384-dim embeddings, 
-embedding_model = HuggingFaceEmbeddings(
-    model_name="sentence-transformers/all-MiniLM-L6-v2",
-     # forcing cpu makes the module deterministic across machines
-    model_kwargs={"device": "cpu"},
-    # makes the embedding model output unit-length vectors.
-    # we have set  Chroma  to "cosine"  here both sides agree as cosine on unit vectors = dot product.
-    encode_kwargs={"normalize_embeddings": True}
-)
-# Open the database if the folder already has data we connect to it. while If its empty chroma makes a new empty collection.
-academic_vectorstore = Chroma(
-    collection_name=ACADEMIC_COLLECTION_NAME,
-    embedding_function=embedding_model,
-    persist_directory=str(ACADEMIC_DB_PATH),
-      #tell chroma to use cosine distance. If we didn't set this,chroma will use L2 (straight-line distance),
-    collection_metadata={"hnsw:space": "cosine"}
-)
-# The reranker model. It takes (query, chunk) pairs and gives a score. ms-marco-MiniLM-L-6-v2 is a small model trained on MS MARCO
-#  it fits our use case where queries are short and our chunks are 900 chars.
-cross_encoder = CrossEncoder(
-    "cross-encoder/ms-marco-MiniLM-L-6-v2"
-)
+class AcademicRAGService:
+    """Own academic retrieval models, vector data, and per-thread statistics."""
+      # Encapsulates all heavy state: models + vectorstore + splitter + stats cache.
 
-# this is here we store retrieval stats after each query. The retriever writes here, and the stats reporter reads it back later without
-# re-running the whole pipeline. Keyed by thread_id so two users don't overwrite each other's stats.
-CURRENT_RETRIEVAL_STATISTICS = {}
+    def __init__(self):
+        self._embedding_model = HuggingFaceEmbeddings(
+            model_name="sentence-transformers/all-MiniLM-L6-v2",    # Small, fast bi-encoder: 384-dim embeddings, runs well on CPU.
+            model_kwargs={"device": "cpu"},   # Pin to CPU so it works everywhere 
+            encode_kwargs={"normalize_embeddings": True}  # L2-normalize makes unit vectors so cosine distance == dot product (Chroma uses cosine below).
+        )
+        self._vectorstore = Chroma(
+            collection_name=ACADEMIC_COLLECTION_NAME, # Collection name
+            embedding_function=self._embedding_model, #telling tit how to embed
+            persist_directory=str(ACADEMIC_DB_PATH),   # Save on disk
+            collection_metadata={"hnsw:space": "cosine"} # Cosine distance
+        )
+        self._cross_encoder = CrossEncoder(
+            "cross-encoder/ms-marco-MiniLM-L-6-v2"    # Reranker model
+        )
+        self._retrieval_statistics = {} # Per-thread stats
+        self._text_splitter = RecursiveCharacterTextSplitter(
+            chunk_size=900,  # 900 chars/chunk
+            chunk_overlap=150 #150 overlap
+        )
+
+    #Service Methods (public)
+    def save_statistics(self, thread_id: str, statistics: dict):
+         # Treat an empty thread_id as a single shared "default" slot.
+        key = thread_id or "default"
+        # Overwrite with the latest retrieval run for this thread.
+        self._retrieval_statistics[key] = statistics
+
+    def add_papers(self, papers: list[dict]) -> dict:
+         # call add_academic_papers_to rag ingestion function.
+        return add_academic_papers_to_rag(papers)
+
+    def retrieve(self, query: str, thread_id: str = "", k: int = 15, candidate_k: int = 70) -> str:
+        # call retrieve_from_academic_rag function.
+        return retrieve_from_academic_rag(query, thread_id, k, candidate_k)
+
+    def retrieve_from_selected_urls(self, query: str, selected_urls: list[str], thread_id: str = "") -> str:
+         # Hand off to the search function that only looks at chosen papers.
+        return retrieve_from_selected_urls(query, selected_urls, thread_id)
+
+    def get_statistics(self, thread_id: str = "") -> str:
+         # Hand off to the stats report function.
+        return get_academic_rag_statistics(thread_id)
+
+# Create One global instance.
+academic_rag_service = AcademicRAGService()
+#will give the embedding model name
+embedding_model = academic_rag_service._embedding_model
+#will give the vectorSpace
+academic_vectorstore = academic_rag_service._vectorstore
+#will give the reranker model
+cross_encoder = academic_rag_service._cross_encoder
+#will give the statistics of report
+CURRENT_RETRIEVAL_STATISTICS = academic_rag_service._retrieval_statistics
+#will give the text splitter
+text_splitter = academic_rag_service._text_splitter
+
+
 def save_retrieval_statistics(thread_id: str, statistics: dict):
-    key = thread_id or "default"
-     # Replace the old stats completely. We don't merge, because stats are a snapshot of the latest query
-    CURRENT_RETRIEVAL_STATISTICS[key] = statistics
-
-# The text splitter 900 chars is about 150-200 words
-text_splitter = RecursiveCharacterTextSplitter(
-    chunk_size=900,
-    chunk_overlap=150
-)
+      # Saves the retrieval stats for this thread by calling the service's save method.
+    return academic_rag_service.save_statistics(thread_id, statistics)
 
 
+#DOI helpers
 def normalize_doi(doi):
+    # The goal is to  make "https://doi.org/10.x" and "10.x" look the same so we don't add the same paper twice.
     # if it's empty return None 
     if not doi:
         return None
@@ -123,45 +155,64 @@ def normalize_doi(doi):
 
 
 def get_paper_id(paper: dict) -> str | None:
+    # We try DOI first (most reliable), then OpenAlex ID.
     metadata = paper.get("metadata") or paper
+       # Get the metadata. If it's missing, just use the whole paper dict.
     doi = normalize_doi(metadata.get("doi"))
     if doi:
-        return f"doi:{doi}"
+        return f"doi:{doi}"  # Make a DOI-based ID.
     openalex_id = metadata.get("openalex_id")
-    if openalex_id:
+    if openalex_id:  # Fall back to OpenAlex ID.
         return f"openalex:{str(openalex_id).strip()}"
+     # No ID means we cannot use this paper.
     return None
 
 
 def paper_already_exists(paper_id: str, doi=None) -> bool:
-    result = academic_vectorstore.get(
+     # Two check first is  fast ID lookup, then slow DOI scan.
+      # We only need to know if one match exists.
+    result = academic_rag_service._vectorstore.get(
         where={"paper_id": paper_id}, limit=1
     )
     if result["ids"]:
-        return True
+        return True  # Found by exact ID.
     normalized_doi = normalize_doi(doi)
     if normalized_doi:
-        stored_data = academic_vectorstore.get(include=["metadatas"])
+         # Pull all metadata to look at DOIs.
+        stored_data = academic_rag_service._vectorstore.get(include=["metadatas"])
         for metadata in stored_data.get("metadatas") or []:
             if not metadata:
-                continue
+                continue  # Skip empty rows.
             stored_doi = normalize_doi(metadata.get("doi"))
             if stored_doi == normalized_doi:
+                # if doi matches then return true
                 return True
+            #else return false
     return False
 
 
 def create_chunk_id(paper_id: str, chunk_number: int) -> str:
-    unique_value = f"{paper_id}_{chunk_number}"
+     # Build a stable ID for one chunk. Same paper + same chunk number
+    # always gives the same ID, so re-adding the same paper is safe.
+    unique_value = f"{paper_id}_{chunk_number}"  # Combine the paper ID and the chunk number into one string.
+      # Turn that string into a short 40-character hash and return it.
     return hashlib.sha1(unique_value.encode("utf-8")).hexdigest()
+    
 
 
 def prepare_academic_metadata(paper, paper_id, chunk_id):
+     # Build the metadata dict for One chunk of a paper. A paper is split into many chunks; each chunk gets its own metadata.
+    # Paper-level info (title, authors, DOI...) is copied onto every chunk so we can still cite the paper when we retrieve a single chunk later.
+    # Chroma only stores simple values (string, int, float, bool), so we have to flatten and clean everything here.
+
+    # Read the pdf_source field if its missing  default to empty 
     pdf_source = paper.get("pdf_source") or ""
+    # check if its just a name string with no publisher and sourcetype if yes then only set pdfSource keep rest ""
     if isinstance(pdf_source, str):
         pdf_source_name = pdf_source
         pdf_source_publisher = ""
         pdf_source_type = ""
+    # check if its just a dict if yes then get name,publisher and sourceType and set it   
     elif isinstance(pdf_source, dict):
         pdf_source_name = pdf_source.get("name") or ""
         pdf_source_publisher = pdf_source.get("publisher") or ""
@@ -170,14 +221,16 @@ def prepare_academic_metadata(paper, paper_id, chunk_id):
         pdf_source_name = ""
         pdf_source_publisher = ""
         pdf_source_type = ""
-
+     # Read the authors field if its missing  default to empty 
     authors = paper.get("authors") or []
+    # check if its  a list if yes then join al authors into a string
     if isinstance(authors, list):
         authors = ", ".join(str(a) for a in authors if a)
-
+    #pick the best pdf url if nothing then ""
     citation_pdf_url = (
         paper.get("citation_pdf_url") or paper.get("pdf_url") or ""
     )
+    #clean the doi
     doi = normalize_doi(paper.get("doi"))
 
     metadata = {
@@ -195,15 +248,15 @@ def prepare_academic_metadata(paper, paper_id, chunk_id):
         "paper_type": str(paper.get("paper_type") or ""),
         "open_access": bool(paper.get("open_access", False)),
         "citation_pdf_url": str(citation_pdf_url),
-        "source_url": str(paper.get("extraction_pdf_url") or ""),
-        "extraction_pdf_url": str(paper.get("extraction_pdf_url") or ""),
+        "source_url": str(paper.get("extraction_pdf_url") or ""), #we filter papers by this field later when the user picks specific URLs.
+        "extraction_pdf_url": str(paper.get("extraction_pdf_url") or ""), 
         "pdf_source_name": str(pdf_source_name),
         "pdf_source_publisher": str(pdf_source_publisher),
         "pdf_source_type": str(pdf_source_type),
         "chunk_id": chunk_id,
-        "document_type": "academic",
+        "document_type": "academic",  # tag so we can tell academic chunks apart
     }
-
+    #add relevance_score only if it's a real number
     relevance_score = paper.get("relevance_score")
     if relevance_score is not None:
         try:
@@ -211,66 +264,75 @@ def prepare_academic_metadata(paper, paper_id, chunk_id):
         except (TypeError, ValueError):
             pass
 
-    return metadata
+    return metadata    # Final flat dict ready to be saved with this chunk.
 
 
 def add_academic_papers_to_rag(papers: list[dict]) -> dict:
-    new_documents = []
-    new_ids = []
-    processed = 0
-    skipped = 0
-    failed = 0
-    seen_paper_ids = set()
-    paper_chunk_counts = {}
-
+    # Take a list of scraped papers, clean them, split them into chunks,
+    # and save the new chunks to the vector database.
+    # Returns a small report: how many were added, skipped, or failed.
+    new_documents = []   # The chunks we plan to save.
+    new_ids = []     # The IDs that go with those chunks.
+    processed = 0   # Papers added successfully
+    skipped = 0  # Papers skipped because they were duplicates.
+    failed = 0  # Papers that had bad input or errors.
+    seen_paper_ids = set()   # Papers we already saw in this batch (so we don't add the same one twice).
+    paper_chunk_counts = {}  # For each paper, how many chunks it made (used in the report).
+    #loop through eaach pppr one by one
     for scraped_paper in papers:
         try:
-            extracted_text = scraped_paper.get("content")
-            paper = scraped_paper.get("metadata") or {}
-
+            extracted_text = scraped_paper.get("content")  # The full text of the paper.
+            paper = scraped_paper.get("metadata") or {}  # The paper's info (title, authors, etc).
+            # if content is not a string then failed+=1
             if not isinstance(extracted_text, str):
                 print("Skipping paper: Content must be a string.")
                 failed += 1
                 continue
+            # if content is empty then failed+=1
             if not extracted_text.strip():
                 print("Skipping paper: Empty extracted content.")
                 failed += 1
                 continue
+             # Metadata is not a dict -> skip.
             if not isinstance(paper, dict):
                 print("Skipping paper: Invalid metadata.")
                 failed += 1
                 continue
-
+            # No ID means we can't dedupe or cite it -> skip.
             paper_id = get_paper_id(paper)
             if not paper_id:
                 print("Skipping paper: No unique identifier.")
                 failed += 1
                 continue
-
+            # skip if the ppr is already seen in this batch.
             if paper_id in seen_paper_ids:
                 print(f"Duplicate in current batch: {paper_id}")
                 skipped += 1
                 continue
+            # if not means new ppr then add it to seen list for future checking that its duplicte doesnt come
             seen_paper_ids.add(paper_id)
-
+            # if ppr already in database then skip.
             if paper_already_exists(paper_id, paper.get("doi")):
                 print(f"Paper already exists: {paper_id}")
                 skipped += 1
                 continue
 
             print(f"\nProcessing scraped paper: {paper.get('title')}")
-
-            chunks = text_splitter.split_text(extracted_text)
+            #Split the paper text into chunks
+            chunks = academic_rag_service._text_splitter.split_text(extracted_text)
             if not chunks:
                 print(f"No chunks generated: {paper_id}")
                 failed += 1
                 continue
 
             for chunk_number, chunk in enumerate(chunks):
+                 # A stable ID for this chunk.
                 chunk_id = create_chunk_id(paper_id, chunk_number)
+                 # The cleaned metadata for this chunk.
                 metadata = prepare_academic_metadata(
                     paper, paper_id, chunk_id
                 )
+                 # Collect all chunks with thier ids and metadata for a single bulk save later.
                 new_documents.append(
                     Document(page_content=chunk, metadata=metadata)
                 )
@@ -284,25 +346,29 @@ def add_academic_papers_to_rag(papers: list[dict]) -> dict:
             )
 
         except Exception as e:
+             # If one paper breaks, skip it and keep going with the rest
             print(
                 f"Failed to process paper: "
                 f"{scraped_paper.get('metadata', {}).get('title', 'Unknown')}: {e}"
             )
             failed += 1
-
+     # --- Save only the chunks that are not already in the database ---
     documents_to_add = []
     ids_to_add = []
 
     if new_ids:
-        existing_chunks = academic_vectorstore.get(ids=new_ids)
+        # Ask the database which of these IDs already exist.
+        existing_chunks = academic_rag_service._vectorstore.get(ids=new_ids)
         existing_ids = set(existing_chunks["ids"])
         for document, chunk_id in zip(new_documents, new_ids):
+             # Keep only the chunks that are actually new.
             if chunk_id not in existing_ids:
                 documents_to_add.append(document)
                 ids_to_add.append(chunk_id)
 
         if documents_to_add:
-            academic_vectorstore.add_documents(
+             # Save all new chunks in one call (fast).
+            academic_rag_service._vectorstore.add_documents(
                 documents=documents_to_add, ids=ids_to_add
             )
             print(
@@ -320,22 +386,41 @@ def add_academic_papers_to_rag(papers: list[dict]) -> dict:
 
 
 def reciprocal_rank_fusion(rankings, rrf_k=60):
-    rrf_scores = {}
-    document_map = {}
-    for ranking in rankings:
-        for rank, document in enumerate(ranking, start=1):
+      # rankings = a list of ranked lists, e.g. [vector_results, bm25_results]
+    # rrf_k = smoothing constant (60 is the standard default)
+
+     #We start with an empty `rrf_scores = {}` and `document_map = {}`,
+        #  then loop over each list with `for ranking in rankings` ( vector list and  BM25 ), 
+        # and inside each list we do  `for rank, document in enumerate(ranking, start=1)` gives us each document with its position number;
+        #  for each one we grab `chunk_id` from metadata (or use the text if missing) and do `rrf_scores[chunk_id] = rrf_scores.get(chunk_id, 0) + 1 / (rrf_k + rank)`
+        #  — meaning "take the old score (0 if new), add the points this rank is worth, save it back" — so `Doc_A` at rank 1 in list 1 gets `0.0164`,
+        #  and when it shows up again at rank 2 in list 2 it becomes `0.0164 + 0.0161 = 0.0325`, while a one-time doc like `Doc_D` just gets `0.0159`; we also save `document_map[chunk_id] = document`
+        #  so we can find the real document later; after both lists the scoreboard holds `{"A": 0.0325, "B": 0.0325, "C": 0.0159, "D": 0.0159}` with A and B on top because they appeared in both lists, then `sorted_ids = sorted(rrf_scores, key=lambda c: rrf_scores[c], reverse=True)`
+        #  puts them in order `["A", "B", "C", "D"]`, and `return [document_map[c] for c in sorted_ids]` gives back `[Doc_A, Doc_B, Doc_C, Doc_D]` — the merged list where docs that ranked high in many lists float to the top.
+    rrf_scores = {}  # it Will hold chunk_id → total RRF score across all lists
+    document_map = {}  # Will hold the chunk_id → the actual Document object /chunk content
+    for ranking in rankings:   # For every list (vector list, keyword list, ...) e.g pass 1 = vector results, pass 2 = BM25 results.
+        
+   
+           
+        for rank, document in enumerate(ranking, start=1): 
+            
             chunk_id = document.metadata.get("chunk_id")
             if not chunk_id:
                 chunk_id = document.page_content
+
+              
             rrf_scores[chunk_id] = (
                 rrf_scores.get(chunk_id, 0) + 1 / (rrf_k + rank)
             )
+            
             document_map[chunk_id] = document
     sorted_ids = sorted(
         rrf_scores, key=lambda c: rrf_scores[c], reverse=True
     )
     return [document_map[c] for c in sorted_ids]
-
+# we would get reslus like this below
+             # rrf_scores = { "abc123": 0.032,"def456": 0.016, "ghi789": 0.015,  } 
 
 def _normalize_score(score):
     score = float(score)
@@ -353,7 +438,7 @@ def retrieve_from_academic_rag(
     print("ACADEMIC HYBRID RAG RETRIEVAL STARTED")
     print("=" * 65)
 
-    stored_data = academic_vectorstore.get(
+    stored_data = academic_rag_service._vectorstore.get(
         include=["documents", "metadatas"]
     )
     stored_texts = stored_data.get("documents") or []
@@ -368,7 +453,7 @@ def retrieve_from_academic_rag(
     ]
     print(f"Total stored chunks: {len(all_documents)}")
 
-    vector_results = academic_vectorstore.similarity_search_with_score(
+    vector_results = academic_rag_service._vectorstore.similarity_search_with_score(
         query, k=min(candidate_k, len(all_documents))
     )
     vector_documents = [doc for doc, _ in vector_results]
@@ -391,7 +476,7 @@ def retrieve_from_academic_rag(
         return "No relevant academic content found."
 
     pairs = [(query, d.page_content) for d in fused_documents]
-    rerank_scores = cross_encoder.predict(pairs)
+    rerank_scores = academic_rag_service._cross_encoder.predict(pairs)
     ranked_results = sorted(
         zip(rerank_scores, fused_documents),
         key=lambda item: float(item[0]), reverse=True
@@ -529,7 +614,7 @@ def retrieve_from_selected_urls(
     if not selected_urls:
         return "No valid selected URLs were provided."
 
-    collection_data = academic_vectorstore.get(
+    collection_data = academic_rag_service._vectorstore.get(
         include=["documents", "metadatas"]
     )
     all_documents = []
@@ -589,7 +674,7 @@ def retrieve_from_selected_urls(
     # the safety limit). This guarantees the cross-encoder sees every
     # chunk for the selected URLs, not just the top candidate_k_final.
     n_ann = min(candidate_k_final, total_chunks)
-    vector_results = academic_vectorstore._collection.query(
+    vector_results = academic_rag_service._vectorstore._collection.query(
         query_texts=[query],
         n_results=n_ann,
         where={"source_url": {"$in": matched_source_urls}},
@@ -628,7 +713,7 @@ def retrieve_from_selected_urls(
 
     # Cross-encode every fused candidate, THEN truncate to final_k.
     pairs = [(query, d.page_content) for d in fused_documents]
-    rerank_scores = cross_encoder.predict(pairs)
+    rerank_scores = academic_rag_service._cross_encoder.predict(pairs)
     ranked_results = sorted(
         zip(rerank_scores, fused_documents),
         key=lambda item: float(item[0]), reverse=True
@@ -723,7 +808,7 @@ Content:
 
 
 def get_academic_rag_statistics(thread_id: str = "") -> str:
-    stored_data = academic_vectorstore.get(include=["metadatas"])
+    stored_data = academic_rag_service._vectorstore.get(include=["metadatas"])
     metadatas = stored_data.get("metadatas") or []
     unique_papers = {}
 
@@ -758,7 +843,7 @@ def get_academic_rag_statistics(thread_id: str = "") -> str:
         if openalex_scores else 0.0
     )
 
-    stats = CURRENT_RETRIEVAL_STATISTICS.get(thread_id or "default", {})
+    stats = academic_rag_service._retrieval_statistics.get(thread_id or "default", {})
     if not stats:
         return (
             "No current retrieval statistics available. "

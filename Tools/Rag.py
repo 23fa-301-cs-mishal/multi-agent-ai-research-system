@@ -34,46 +34,46 @@ Path("chroma_db").mkdir(exist_ok=True)
 # 1. EMBEDDING MODEL
 # ==================================================
 
-embeddings = HuggingFaceEmbeddings(
-    model_name="sentence-transformers/all-MiniLM-L6-v2",
-    model_kwargs={"device": "cpu"},
-    encode_kwargs={"normalize_embeddings": True}
-)
+class DocumentRAGService:
+    """Own the models and vector store used for uploaded-document retrieval."""
+
+    def __init__(self):
+        self._embeddings = HuggingFaceEmbeddings(
+            model_name="sentence-transformers/all-MiniLM-L6-v2",
+            model_kwargs={"device": "cpu"},
+            encode_kwargs={"normalize_embeddings": True}
+        )
+        self._vectorstore = Chroma(
+            collection_name="agentic_chatbot_docs",
+            embedding_function=self._embeddings,
+            persist_directory="chroma_db",
+            collection_metadata={"hnsw:space": "cosine"}
+        )
+        self._collection_metadata = self._vectorstore._collection.metadata or {}
+        if self._collection_metadata.get("hnsw:space") != "cosine":
+            raise ValueError(
+                "The existing Chroma collection is not configured for cosine distance. "
+                "Cosine scores cannot safely be calculated using 1 - distance. "
+                "Check the existing collection configuration before continuing. "
+                "The collection has NOT been deleted or recreated."
+            )
+        self._cross_encoder = CrossEncoder(
+            "cross-encoder/ms-marco-MiniLM-L-6-v2",
+            device="cpu"
+        )
+
+    def add_document(self, file_path: str, thread_id: str, document_id: str | None = None):
+        return add_document_to_rag(file_path, thread_id, document_id)
+
+    def retrieve(self, query: str, thread_id: str, k: int = 15, candidate_k: int = 70, document_ids: list[str] | None = None):
+        return retrieve_from_rag(query, thread_id, k, candidate_k, document_ids)
 
 
-# ==================================================
-# 2. VECTOR STORE
-# ==================================================
-
-vectorstore = Chroma(
-    collection_name="agentic_chatbot_docs",
-    embedding_function=embeddings,
-    persist_directory="chroma_db",
-    collection_metadata={"hnsw:space": "cosine"}
-)
-
-# Verify the actual metric of the existing collection.
-# Passing collection_metadata does not change an existing collection's metric.
-
-collection_metadata = vectorstore._collection.metadata or {}
-
-if collection_metadata.get("hnsw:space") != "cosine":
-    raise ValueError(
-        "The existing Chroma collection is not configured for cosine distance. "
-        "Cosine scores cannot safely be calculated using 1 - distance. "
-        "Check the existing collection configuration before continuing. "
-        "The collection has NOT been deleted or recreated."
-    )
-
-
-# ==================================================
-# 3. CROSS ENCODER MODEL
-# ==================================================
-
-cross_encoder = CrossEncoder(
-    "cross-encoder/ms-marco-MiniLM-L-6-v2",
-    device="cpu"
-)
+document_rag_service = DocumentRAGService()
+embeddings = document_rag_service._embeddings
+vectorstore = document_rag_service._vectorstore
+collection_metadata = document_rag_service._collection_metadata
+cross_encoder = document_rag_service._cross_encoder
 
 
 # ==================================================
@@ -151,7 +151,7 @@ def add_document_to_rag(
         for i, chunk in enumerate(chunks)
     ]
 
-    vectorstore.add_documents(docs)
+    document_rag_service._vectorstore.add_documents(docs)
 
     return {
         "document_id": document_id,
@@ -388,7 +388,7 @@ def rerank_documents(
         for doc, score in documents
     ]
 
-    scores = cross_encoder.predict(
+    scores = document_rag_service._cross_encoder.predict(
         pairs,
         batch_size=16,
         show_progress_bar=False
@@ -615,8 +615,8 @@ def retrieve_from_rag(
     # STEP 1: GET DOCUMENTS FOR THIS THREAD
     # --------------------------------------------------
 
-    stored_data = vectorstore.get(
-        where=where_filter,
+    stored_data = document_rag_service._vectorstore.get(
+        where=where_filter, # type: ignore
         include=["documents", "metadatas"]
     )
 
@@ -654,10 +654,10 @@ def retrieve_from_rag(
 
     print("\n[STEP 1] ANN SEARCH")
 
-    ann_raw_results = vectorstore.similarity_search_with_score(
+    ann_raw_results = document_rag_service._vectorstore.similarity_search_with_score(
         query=query,
         k=candidate_count,
-        filter=where_filter
+        filter=where_filter # type: ignore
     )
     # Chroma cosine distance = 1 - cosine similarity
 
@@ -825,7 +825,7 @@ def test_single_document():
     # Check whether this document is already stored.
     # Do not delete existing data or recreate the collection.
 
-    existing_data = vectorstore.get(
+    existing_data = document_rag_service._vectorstore.get(
         where={"thread_id": test_thread_id},
         include=["documents"]
     )

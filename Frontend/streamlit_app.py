@@ -7,8 +7,9 @@ import streamlit as st
 
 from streamlit_client import ResearchlyClient
 from auth import (render_auth,render_logout_sidebar)
+from Frontend.research_user import ResearchUser
 
-from Frontend.auth import Auth
+from Frontend.auth_session import AuthSession
 
 from streamlit_client import AuthExpired
 
@@ -310,13 +311,24 @@ st.markdown(SLATE_CSS, unsafe_allow_html=True)
 # AUTHENTICATION
 # =========================================================
 
-Auth.init_auth_state()
+AuthSession.initialize()
 
-if not Auth.is_authenticated():
+if not AuthSession.is_authenticated():
+    auth_notice = st.session_state.pop("auth_notice", None)
+    if auth_notice:
+        st.warning(auth_notice)
     render_auth(ResearchlyClient())
     st.stop()
 
 client = ResearchlyClient(token=st.session_state.token)
+session_user = st.session_state.get("user") or {}
+current_user = ResearchUser(
+    client=client,
+    id=session_user.get("id"),
+    email=session_user.get("email"),
+    name=session_user.get("name"),
+    created_at=session_user.get("created_at"),
+)
 
 
 # =========================================================
@@ -485,10 +497,10 @@ def render_download_dropdown(key_suffix):
     fmt = "md" if "Markdown" in choice else "latex"
 
     with st.spinner("Preparing download..."):
-        result = client.export_conversation(
+        result = current_user.download_conversation(
             st.session_state.thread_id,
-            st.session_state.model,
             fmt,
+            model=st.session_state.model,
         )
 
     if not result:
@@ -646,12 +658,13 @@ try:
         current = st.session_state.model
         idx = model_options.index(current) if current in model_options else 0
 
-        st.session_state.model = st.selectbox(
+        selected_model = st.selectbox(
             "Model",
             options=model_options,
             index=idx,
             label_visibility="collapsed",
         )
+        st.session_state.model = current_user.select_model(selected_model)
 
         c_pause, c_resume = st.columns(2)
 
@@ -664,7 +677,7 @@ try:
                     and not st.session_state.workflow_paused
                 ),
             ):
-                client.pause(st.session_state.thread_id)
+                current_user.pause(st.session_state.thread_id)
                 st.info("Pause requested.")
 
         with c_resume:
@@ -688,10 +701,10 @@ try:
                         unsafe_allow_html=True,
                     )
 
-                    for event in client.stream_resume(
+                    for event in current_user.resume(
                         st.session_state.thread_id,
-                        st.session_state.model,
                         resume_value=True,
+                        model=st.session_state.model,
                     ):
                         if not isinstance(event, dict):
                             continue
@@ -778,7 +791,7 @@ try:
         # =====================================================
 
         st.divider()
-        render_logout_sidebar()
+        render_logout_sidebar(current_user)
 
 
     # =========================================================
@@ -919,7 +932,7 @@ try:
 
             for f in st.session_state.staged_files:
                 with st.spinner(f"Uploading {f['name']}..."):
-                    res = client.upload_document(
+                    res = current_user.upload_document(
                         st.session_state.thread_id,
                         f["name"],
                         f["bytes"],
@@ -978,10 +991,10 @@ try:
                         unsafe_allow_html=True,
                     )
 
-                    for event in client.stream_resume(
+                    for event in current_user.resume(
                         st.session_state.thread_id,
-                        st.session_state.model,
                         resume_value=prompt,
+                        model=st.session_state.model,
                     ):
                         if not isinstance(event, dict):
                             continue
@@ -1074,10 +1087,10 @@ try:
                     unsafe_allow_html=True,
                 )
 
-                for event in client.stream_chat(
+                for event in current_user.query(
                     st.session_state.thread_id,
                     prompt,
-                    st.session_state.model,
+                    model=st.session_state.model,
                 ):
                     if not isinstance(event, dict):
                         continue
@@ -1162,6 +1175,8 @@ try:
             st.rerun()
 
 
-except AuthExpired:
-    Auth.logout()
+except AuthExpired as error:
+    auth_notice = error.get_message()
+    current_user.logout()
+    st.session_state["auth_notice"] = auth_notice
     st.rerun()

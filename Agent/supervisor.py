@@ -1,3 +1,5 @@
+
+from Agent.node import AgentNode
 import json
 import re
 from typing import Any
@@ -40,7 +42,11 @@ def get_user_message(state):
 
 def get_conversation_history(state, current_user_message, max_messages=12):
     # Keep enough history for follow-ups without sending the entire conversation.
-    messages = state.get("messages", []) or []
+    messages = (
+        state.get("conversation_history")
+        or state.get("messages", [])
+        or []
+    )
     conversation = []
     for message in messages:
         role = None
@@ -125,6 +131,144 @@ def normalize_requested_paper_count(value):
         return 10
 
 
+def format_candidate_papers(papers):
+    if not isinstance(papers, list) or not papers:
+        return "No papers from an earlier search are available."
+
+    formatted = []
+    for index, paper in enumerate(papers, start=1):
+        if not isinstance(paper, dict):
+            continue
+        metadata = paper.get("metadata")
+        if not isinstance(metadata, dict):
+            metadata = paper
+        title = str(metadata.get("title") or "Untitled paper").strip()
+        authors = metadata.get("authors") or []
+        if isinstance(authors, str):
+            authors = [authors]
+        if not isinstance(authors, list):
+            authors = []
+        author_text = ", ".join(
+            str(author.get("name") or author.get("author") or "Unknown")
+            if isinstance(author, dict) else str(author)
+            for author in authors[:4]
+        )
+        year = metadata.get("year") or "Unknown year"
+        doi = metadata.get("doi") or ""
+        details = [f"{index}. {title}", str(year)]
+        if author_text:
+            details.append(author_text)
+        if doi:
+            details.append(f"DOI: {doi}")
+        formatted.append(" | ".join(details))
+    return "\n".join(formatted) or "No papers from an earlier search are available."
+
+
+def normalize_referenced_paper_numbers(values, paper_count):
+    if not isinstance(values, (list, tuple)):
+        return []
+
+    normalized = []
+    for value in values:
+        if isinstance(value, bool):
+            continue
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= number <= paper_count and number not in normalized:
+            normalized.append(number)
+    return normalized
+
+
+def normalize_paper_reference_text(value):
+    normalized = re.sub(r"[^a-z0-9]+", " ", str(value or "").lower())
+    return " ".join(normalized.split())
+
+
+def extract_explicit_paper_numbers(user_message, allow_contextual_number=False):
+    found = []
+    number_pattern = re.compile(
+        r"\b(?:papers?|candidates?)\s*"
+        r"(?:(?:numbers?|nos?\.?)\s*)?(?:#\s*)?"
+        r"(\d+(?:(?:\s*,\s*|\s+and\s+|\s*&\s*)#?\d+)*)",
+        re.IGNORECASE,
+    )
+    for match in number_pattern.finditer(user_message):
+        for value in re.findall(r"\d+", match.group(1)):
+            number = int(value)
+            if number not in found:
+                found.append(number)
+
+    if allow_contextual_number:
+        clarification_reply = re.fullmatch(r"\s*(\d+)\s*\.?\s*", user_message)
+        if clarification_reply:
+            number = int(clarification_reply.group(1))
+            if number not in found:
+                found.append(number)
+    return found
+
+
+def resolve_candidate_paper_references(
+    user_message,
+    papers,
+    model_numbers,
+    model_confidence="",
+    allow_bare_number=False,
+):
+    # Prefer identifiers the user actually supplied over a model's guess.
+    explicit_numbers = extract_explicit_paper_numbers(
+        user_message, allow_contextual_number=allow_bare_number
+    )
+    normalized_message = normalize_paper_reference_text(user_message)
+    title_numbers = []
+    doi_numbers = []
+
+    for index, paper in enumerate(papers, start=1):
+        if not isinstance(paper, dict):
+            continue
+        metadata = paper.get("metadata")
+        if not isinstance(metadata, dict):
+            metadata = paper
+
+        title = normalize_paper_reference_text(metadata.get("title"))
+        if title and len(title.split()) >= 2 and title in normalized_message:
+            title_numbers.append(index)
+
+        doi = normalize_paper_reference_text(metadata.get("doi"))
+        if doi and doi in normalized_message:
+            doi_numbers.append(index)
+
+    direct_references = list(dict.fromkeys(title_numbers + doi_numbers))
+    if len(direct_references) > 1:
+        return [], "The message matches more than one candidate paper."
+    if explicit_numbers:
+        if any(number < 1 or number > len(papers) for number in explicit_numbers):
+            return [], "A paper number in the message is outside the candidate list."
+        if direct_references and direct_references != explicit_numbers:
+            return [], "The paper number and paper title in the message do not match."
+        return explicit_numbers, ""
+    if direct_references:
+        return direct_references, ""
+    if model_numbers:
+        if model_confidence == "high":
+            return model_numbers, ""
+        return [], (
+            "I couldn't confidently determine which candidate paper you mean."
+        )
+    if model_confidence in {"low", "medium"} and papers:
+        return [], "The message does not identify a specific candidate paper."
+    return [], ""
+
+
+def build_paper_reference_clarification(papers, reason):
+    return (
+        f"{reason} Could you clarify which candidate you mean?\n\n"
+        "Candidate papers:\n"
+        f"{format_candidate_papers(papers)}"
+    )
+
+
 def get_document_ids(state):
     # Limit document search to this conversation's uploads.
     documents = (
@@ -146,16 +290,55 @@ def has_uploaded_documents(state):
     return bool(state.get("processed_documents") or state.get("uploaded_documents"))
 
 
-def create_supervisor_node(llm):
+def _fresh_turn_outputs():
+    """Clear result fields that must not leak from an earlier turn."""
+    return {
+        "answer": "",
+        "report": "",
+        "report_content": "",
+        "report_approved": False,
+        "report_available": False,
+        "report_status": "",
+        "related_to_previous_research": False,
+        "revision_count": 0,
+        "quality_target_met": False,
+        "critic_quality_score": 0.0,
+        "critic_evaluation": {},
+        "critic_feedback": [],
+        "critique": "",
+        "retrieval_query": "",
+        "prior_report_context": "",
+        "requested_paper_numbers": [],
+        "pending_paper_query": "",
+        "retrieved_chunks": [],
+        "retrieved_context": "",
+        "academic_rag_statistics": {},
+        "combined_evidence_context": "",
+        "source_evidence_chunks": [],
+        "uploaded_document_text": "",
+        "citations": [],
+        "references": [],
+        "papers_avg": 0.0,
+        "chunks_avg": 0.0,
+        "paper_coverage": 0.0,
+        "quality_score": 0.0,
+        "error": "",
+    }
 
+
+class SupervisorAgent(AgentNode):
+    def __init__(self, llm):
+        super().__init__("supervisor", llm=llm)
     # Classify the request and return the route the graph should follow.
-    def supervisor_node(state):
+    def __call__(self, state):
+        llm = self._dependencies["llm"]
         # Prefer the current user turn, with history as a fallback.
         user_message = get_user_message(state)
         # Empty input cannot be classified or searched.
         if not user_message:
             # Return this branch result to the workflow graph.
             return {
+                **_fresh_turn_outputs(),
                 "error": "No user message was provided.",
                 "current_agent": "supervisor",
                 "next_agent": END,
@@ -168,6 +351,16 @@ def create_supervisor_node(llm):
         conversation_history = get_conversation_history(
             state=state, current_user_message=user_message,
         )
+        candidate_papers = state.get("research_papers") or []
+        candidate_paper_context = format_candidate_papers(candidate_papers)
+        user_memory = str(state.get("user_memory") or "").strip()
+        prior_report_context = str(
+            state.get("prior_report_context") or ""
+        ).strip()
+        pending_paper_query = str(
+            state.get("pending_paper_query") or ""
+        ).strip()
+        report_context_for_classification = prior_report_context[:4000]
 
         # Log the inputs to help diagnose classification and routing.
         print("\n========== SUPERVISOR DEBUG ==========")
@@ -189,11 +382,20 @@ Classify the user's latest request and determine the correct standalone query.
 PREVIOUS CONVERSATION:
 {conversation_history}
 
+SAVED USER FACTS AND PREFERENCES:
+{user_memory or "No saved personal facts or preferences."}
+
+LATEST SAVED REPORT (context only; do not assume the new question is related):
+{report_context_for_classification or "No saved report is available."}
+
 LATEST USER MESSAGE:
 {user_message}
 
 UPLOADED DOCUMENTS AVAILABLE:
 {documents_available}
+
+PAPERS FROM THIS THREAD'S EARLIER SEARCH:
+{candidate_paper_context}
 
 AVAILABLE TASK TYPES:
 
@@ -203,21 +405,28 @@ AVAILABLE TASK TYPES:
 4. document_and_academic — Requires BOTH uploaded documents AND academic papers.
 
 CONTEXT-RESOLUTION RULES:
-1. Interpret latest message in context of previous conversation.
-2. Resolve references (it, this, that, these, those, the topic, related research).
-3. If user says "the latest research on it", identify the topic from context.
-4. Do not send unresolved pronouns as the academic query when topic is known.
-5. Do not invent topics when the reference cannot be resolved.
-6. Preserve the user's intended research topic.
-7. If the user explicitly changes topic, use the new topic.
-8. Only classify as academic_research when the user explicitly wants papers,
-   recent literature, scholarly studies, or a report.
+1. Use prior turns only to resolve a clear reference in the latest message.
+2. Resolve references such as "that report", "those papers", "this finding", or "it" when the connection is clear.
+3. A standalone question on a new topic is unrelated even if it follows a research report.
+4. Do not assume every question after a report is a follow-up.
+5. Set reuse_prior_research to true only when the latest message clearly asks about the prior report, selected papers, or their evidence.
+6. Set reuse_prior_research to false for general questions or a changed topic.
+7. Do not send unresolved pronouns as an academic query when the topic is known.
+8. Do not invent a topic or connection when a reference cannot be resolved.
+9. Use saved user facts only when relevant; never invent personal facts.
+10. Only classify as academic_research when the user wants academic sources or explicitly requests a report.
+11. Any request clearly referring to a prior report or its evidence is a follow-up, regardless of whether the user asks a question, requests an explanation, summary, comparison, critique, table, diagram, or another format.
+12. If the user refers to one or more papers in the earlier-search list, return their 1-based list numbers in referenced_paper_numbers. Do this even if their full text has not yet been processed.
+13. Resolve paper references by meaning, not only exact words. Use the candidate list order, titles, authors, DOI, descriptions, and prior conversation to interpret natural references such as "the one at the end", "the paper by Zhao", or "the study about the missing global dimension".
+14. Set paper_reference_confidence to "high" only when one candidate is clearly identified by the latest message or conversation context. If multiple candidates fit, or there is not enough context, return no paper numbers and use "low".
 
 TASK CLASSIFICATION RULES:
 - document_qa when the user references an uploaded document.
-- academic_research when the user wants papers / research / a report.
+- academic_research when the user asks for academic sources, papers, recent literature, or a report.
 - document_and_academic when BOTH are explicitly needed.
-- normal_qa for general questions.
+- normal_qa for general questions, including standalone questions after a report.
+- For a clear follow-up about a prior report, use normal_qa unless new academic sources or a new report are requested, and set reuse_prior_research to true.
+- When a follow-up asks to compare against a listed candidate paper, include that candidate's number in referenced_paper_numbers.
 - document_qa requires uploaded documents. Fall back to normal_qa if none.
 - document_and_academic requires documents. Fall back to academic_research if none.
 
@@ -234,7 +443,10 @@ Return ONLY valid JSON:
 {{
     "task_type": "academic_research",
     "query": "standalone query",
-    "requested_paper_count": 20
+    "requested_paper_count": 20,
+    "reuse_prior_research": false,
+    "referenced_paper_numbers": [],
+    "paper_reference_confidence": "none"
 }}
 """
 
@@ -243,9 +455,9 @@ Return ONLY valid JSON:
             # Request a machine-readable decision from the model.
             response = llm.invoke([
                 SystemMessage(content=(
-                    "You are the Supervisor Agent. Use the previous conversation "
-                    "to resolve follow-up references. Classify requests accurately. "
-                    "Return only valid JSON."
+                    "You are the Supervisor Agent. Use prior turns only when the "
+                    "latest message clearly refers to them. Treat standalone questions "
+                    "as new tasks. Return only valid JSON."
                 )),
                 HumanMessage(content=prompt),
             ])
@@ -259,11 +471,52 @@ Return ONLY valid JSON:
             requested_paper_count = normalize_requested_paper_count(
                 decision.get("requested_paper_count", 10)
             )
+            reuse_prior_research = decision.get("reuse_prior_research") is True
+            referenced_paper_numbers = normalize_referenced_paper_numbers(
+                decision.get("referenced_paper_numbers"),
+                len(candidate_papers),
+            )
+            paper_reference_confidence = str(
+                decision.get("paper_reference_confidence") or ""
+            ).strip().lower()
+            referenced_paper_numbers, reference_error = (
+                resolve_candidate_paper_references(
+                    user_message,
+                    candidate_papers,
+                    referenced_paper_numbers,
+                    model_confidence=paper_reference_confidence,
+                    allow_bare_number=bool(pending_paper_query),
+                )
+            )
+            if reference_error:
+                clarification = build_paper_reference_clarification(
+                    candidate_papers, reference_error
+                )
+                return {
+                    **_fresh_turn_outputs(),
+                    "user_message": user_message,
+                    "query": user_message,
+                    "original_query": user_message,
+                    "answer": clarification,
+                    "messages": [AIMessage(content=clarification)],
+                    "task_type": "normal_qa",
+                    "output_mode": "answer",
+                    "current_agent": "supervisor",
+                    "next_agent": END,
+                    "workflow_status": "paper_reference_clarification",
+                    "pending_paper_query": (
+                        pending_paper_query or user_message
+                    ),
+                    "error": "",
+                }
+            if referenced_paper_numbers:
+                reuse_prior_research = True
         except Exception as error:
             # Log progress for troubleshooting.
             print(f"[SUPERVISOR ERROR] {error}")
             # Return this branch result to the workflow graph.
             return {
+                **_fresh_turn_outputs(),
                 "error": f"Supervisor classification failed: {error}",
                 "current_agent": "supervisor",
                 "next_agent": END,
@@ -347,19 +600,13 @@ Return ONLY valid JSON:
         # Normalize the request for simple intent checks.
         msg_lower = user_message.strip().lower()
 
-        # Detect question wording that may refer to already selected papers.
-        is_question = (
-            user_message.strip().endswith("?")
-            or any(msg_lower.startswith(w) for w in (
-                "what ", "how ", "why ", "when ", "which ", "who ",
-                "explain ", "tell me ", "summarize ", "describe ",
-            ))
-        )
-        # Detect report requests that should start a fresh writing workflow.
+        # Recognize explicit report-generation requests without treating a
+        # reference to an existing report as a request to write another one.
         is_report_request = any(kw in msg_lower for kw in (
-            "report", "write a", "comprehensive", "literature review",
-            "survey", "in-depth", "full analysis", "detailed analysis",
-            "research report",
+            "write a report", "generate a report", "create a report",
+            "prepare a report", "comprehensive report", "detailed report",
+            "literature review", "survey", "in-depth analysis",
+            "full analysis", "detailed analysis", "research report on",
         ))
         # Detect requests that need a new paper search.
         asks_new_papers = any(kw in msg_lower for kw in (
@@ -369,9 +616,11 @@ Return ONLY valid JSON:
 
         # Reuse indexed papers only for ordinary follow-up questions.
         if (
-            prior_selected
-            and prior_ingested
-            and is_question
+            reuse_prior_research
+            and (
+                referenced_paper_numbers
+                or (prior_selected and prior_ingested)
+            )
             and not is_report_request
             and not asks_new_papers
         ):
@@ -380,16 +629,38 @@ Return ONLY valid JSON:
             # Log progress for troubleshooting.
             print(f"Prior papers: {len(prior_selected)}")
             # Route the follow-up directly to retrieval over existing papers.
+            resolved_query = query
+            resolved_user_message = user_message
+            if referenced_paper_numbers:
+                paper_titles = []
+                for number in referenced_paper_numbers:
+                    paper = candidate_papers[number - 1]
+                    metadata = paper.get("metadata")
+                    if not isinstance(metadata, dict):
+                        metadata = paper
+                    paper_titles.append(
+                        str(metadata.get("title") or "Untitled paper")
+                    )
+                resolved_user_message = pending_paper_query or user_message
+                resolved_query = (
+                    f"{resolved_user_message}\n\n"
+                    "Confirmed candidate paper(s): "
+                    + "; ".join(paper_titles)
+                )
             return {
-                "user_message": user_message,
-                "query": query,
-                "original_query": query,
+                **_fresh_turn_outputs(),
+                "user_message": resolved_user_message,
+                "query": resolved_query,
+                "original_query": resolved_query,
                 "requested_paper_count": requested_paper_count,
                 "task_type": "academic_research",
                 "output_mode": "answer",
                 "current_agent": "supervisor",
                 "next_agent": "retriever_agent",
                 "workflow_status": "running",
+                "related_to_previous_research": True,
+                "prior_report_context": prior_report_context,
+                "requested_paper_numbers": referenced_paper_numbers,
                 "error": "",
             }
 
@@ -412,6 +683,7 @@ Return ONLY valid JSON:
 
         # Return the values needed by downstream nodes and routing edges.
         return {
+            **_fresh_turn_outputs(),
             "user_message": user_message,
             "query": query,
             "original_query": query,
@@ -421,10 +693,18 @@ Return ONLY valid JSON:
             "current_agent": "supervisor",
             "next_agent": next_agent,
             "workflow_status": "running",
+            "related_to_previous_research": reuse_prior_research,
+            "prior_report_context": (
+                prior_report_context if reuse_prior_research else ""
+            ),
+            "requested_paper_numbers": (
+                referenced_paper_numbers if reuse_prior_research else []
+            ),
             "error": "",
         }
 
-    return supervisor_node
+def create_supervisor_node(llm):
+    return SupervisorAgent(llm)
 
 
 def route_from_supervisor(state):
@@ -432,10 +712,12 @@ def route_from_supervisor(state):
     return state.get("next_agent", END)
 
 
-def create_document_retrieval_node(llm):
-
+class DocumentRetrievalAgent(AgentNode):
+    def __init__(self, llm):
+        super().__init__("document_retrieval", llm=llm)
     # Keep document search separate from paper discovery.
-    def document_retrieval_node(state):
+    def __call__(self, state):
+        llm = self._dependencies["llm"]
         # Mark the start of document-specific processing.
         print("\n========== DOCUMENT RETRIEVAL STARTED ==========")
         # Use the resolved query, falling back to the latest user wording.
@@ -557,13 +839,16 @@ Rules:
             "error": "",
         }
 
-    return document_retrieval_node
+def create_document_retrieval_node(llm):
+    return DocumentRetrievalAgent(llm)
 
 
-def create_combined_answer_node(llm):
-
+class CombinedAnswerAgent(AgentNode):
+    def __init__(self, llm):
+        super().__init__("combined_answer", llm=llm)
     # Answer questions directly or send report evidence to the writer.
-    def combined_answer_node(state):
+    def __call__(self, state):
+        llm = self._dependencies["llm"]
         # Mark the start of final answer preparation.
         print("\n========== COMBINED ANSWER NODE ==========")
 
@@ -573,6 +858,11 @@ def create_combined_answer_node(llm):
         academic_evidence = str(state.get("retrieved_context", "")).strip()
         # Calculate academic_chunks from the current values.
         academic_chunks = state.get("retrieved_chunks", []) or []
+        prior_report_context = (
+            str(state.get("prior_report_context") or "").strip()
+            if state.get("related_to_previous_research") is True
+            else ""
+        )
 
         # Rebuild academic context from chunks if no combined text was stored.
         if not academic_evidence and academic_chunks:
@@ -593,6 +883,10 @@ def create_combined_answer_node(llm):
         if academic_evidence:
             # Perform the operation needed at this workflow step.
             combined_parts.append("ACADEMIC RESEARCH EVIDENCE:\n" + academic_evidence)
+        if prior_report_context:
+            combined_parts.append(
+                "RELATED PRIOR REPORT:\n" + prior_report_context
+            )
         # Join the available sources into one prompt context.
         combined_context = "\n\n".join(combined_parts)
 
@@ -646,12 +940,16 @@ def create_combined_answer_node(llm):
 
         # Recover the user's question for the answer-generation prompt.
         user_query = (
-            state.get("user_message") or state.get("original_query")
-            or state.get("query") or ""
+            state.get("user_message") or state.get("original_query") or ""
         ).strip()
+        resolved_query = str(
+            state.get("query") or user_query
+        ).strip()
+        user_memory = str(state.get("user_memory") or "").strip()
+        memory_context = user_memory or "No saved personal facts or preferences."
 
         # Ground the response in retrieved sources when any are available.
-        if combined_context:
+        if combined_context or prior_report_context:
             # Prepare answer_prompt for the next workflow step.
             answer_prompt = f"""
 Answer the user's question using the evidence below.
@@ -659,8 +957,14 @@ Answer the user's question using the evidence below.
 USER QUESTION:
 {user_query}
 
+SUPERVISOR-RESOLVED REQUEST:
+{resolved_query}
+
+SAVED USER FACTS AND PREFERENCES:
+{memory_context}
+
 AVAILABLE EVIDENCE:
-{combined_context}
+{combined_context or "No additional retrieved evidence is available."}
 
 RULES:
 1. Use evidence when relevant.
@@ -668,6 +972,7 @@ RULES:
 3. Keep uploaded-document evidence distinct from academic evidence.
 4. If evidence does not answer part of the question, state what's missing.
 5. Provide a clear, direct, well-organized answer.
+6. Treat a prior report as context for the requested follow-up, not as new source evidence.
 """
         else:
             # Allow general knowledge answers when no retrieval evidence exists.
@@ -677,7 +982,13 @@ Answer the user's question using your knowledge.
 USER QUESTION:
 {user_query}
 
-No retrieval evidence was provided. Answer accurately.
+SAVED USER FACTS AND PREFERENCES:
+{memory_context}
+
+No retrieval evidence was provided. Answer accurately. Use saved facts only when they answer the question.
+
+SUPERVISOR-RESOLVED REQUEST:
+{resolved_query}
 """
 
         # Return generation errors instead of an empty answer.
@@ -685,8 +996,12 @@ No retrieval evidence was provided. Answer accurately.
             # Ask the model to answer using the available evidence or its general knowledge.
             response = llm.invoke([
                 SystemMessage(content=(
-                    "You are the CombinedAnswer component. "
-                    "Answer clearly and accurately. Ground answers in evidence."
+                    "You are the CombinedAnswer component. Answer clearly and accurately. "
+                    "Use saved user facts only when relevant. If a user asks about a "
+                    "saved fact and none is available, say you do not have it. "
+                    "Ground research answers in evidence. When related prior report "
+                    "context is supplied, use it for the follow-up and do not claim "
+                    "that the report is unavailable."
                 )),
                 HumanMessage(content=answer_prompt),
             ])
@@ -724,4 +1039,5 @@ No retrieval evidence was provided. Answer accurately.
             "messages": [AIMessage(content=answer)],
         }
 
-    return combined_answer_node
+def create_combined_answer_node(llm):
+    return CombinedAnswerAgent(llm)

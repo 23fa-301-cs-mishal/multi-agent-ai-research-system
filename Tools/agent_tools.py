@@ -4,18 +4,13 @@ from pathlib import Path
 from typing import List, Optional
 import uuid
 
-from database.Database import Database
+import database.Database as database_ops
 from Tools.Search import search_research_papers
 from Tools.scraper import download_and_extract_pdf
-from Tools.Rag import retrieve_from_rag
+from Tools.Rag import document_rag_service
 from Tools.query_expansion import get_current_thread_id
 
-from Tools.academic_rag import (
-    add_academic_papers_to_rag,
-    retrieve_from_academic_rag,
-    get_academic_rag_statistics,
-    retrieve_from_selected_urls,
-)
+from Tools.academic_rag import academic_rag_service
 
 load_dotenv(override=True)
 
@@ -44,8 +39,8 @@ def search_uploaded_documents(
     """Search uploaded documents. Optionally restrict to document IDs."""
     thread_id = get_current_thread_id()
     if document_ids is None:
-        return retrieve_from_rag(query=query, thread_id=thread_id)
-    return retrieve_from_rag(
+        return document_rag_service.retrieve(query=query, thread_id=thread_id)
+    return document_rag_service.retrieve(
         query=query, thread_id=thread_id, document_ids=document_ids
     )
 
@@ -150,7 +145,7 @@ def selected_url_retriever(
     academic_rag from the number of selected papers that actually have
     stored chunks and their combined chunk count.
     """
-    return retrieve_from_selected_urls(
+    return academic_rag_service.retrieve_from_selected_urls(
         query=query,
         selected_urls=selected_urls,
         thread_id=thread_id,
@@ -166,13 +161,13 @@ def ingest_academic_papers(scraped_papers: list[dict]) -> dict:
             "chunks_inserted": 0, "paper_chunk_counts": {},
             "error": "No successfully scraped papers were provided.",
         }
-    return add_academic_papers_to_rag(scraped_papers)
+    return academic_rag_service.add_papers(scraped_papers)
 
 
 @tool
 def academic_research_rag(query: str, thread_id: str = "") -> str:
     """Retrieve relevant research from Academic ChromaDB."""
-    return retrieve_from_academic_rag(
+    return academic_rag_service.retrieve(
         query=query, thread_id=thread_id, k=15, candidate_k=70
     )
 
@@ -180,7 +175,7 @@ def academic_research_rag(query: str, thread_id: str = "") -> str:
 @tool
 def academic_rag_statistics(thread_id: str = "") -> str:
     """Return Academic ChromaDB retrieval statistics."""
-    return str(get_academic_rag_statistics(thread_id=thread_id))
+    return str(academic_rag_service.get_statistics(thread_id=thread_id))
 
 
 def format_ieee_author(author):
@@ -314,7 +309,7 @@ def citation_maker(papers: list[dict]) -> str:
 @tool
 def remember_this(memory: str) -> str:
     """Save an important user preference or fact into long-term memory."""
-    return Database.save_memory(
+    return database_ops.save_memory(
         thread_id=get_current_thread_id(), memory=memory
     )
 
@@ -322,7 +317,7 @@ def remember_this(memory: str) -> str:
 @tool
 def recall_memory(query: str) -> str:
     """Recall long-term memories about the user."""
-    return Database.search_memory(
+    return database_ops.search_memory(
         thread_id=get_current_thread_id(), query=query
     )
 

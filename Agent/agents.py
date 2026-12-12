@@ -64,80 +64,109 @@ ALLOWED_MODELS = [
 MODEL_FALLBACKS = [m for m in ALLOWED_MODELS if m != DEFAULT_MODEL]
 
 
+class ResearchAgentRuntime:
+    """Own model graph caching and per-conversation pause state."""
+
+    def __init__(self):
+        self._pause_events = {}
+        self._pause_lock = threading.Lock()
+        self._agent_cache = {}
+
+    def normalize_model_name(self, model_name=None):
+        if not model_name:
+            return DEFAULT_MODEL
+        model_name = model_name.strip()
+        if model_name not in ALLOWED_MODELS:
+            return DEFAULT_MODEL
+        return model_name
+
+    def _get_pause_event(self, thread_id):
+        with self._pause_lock:
+            if thread_id not in self._pause_events:
+                self._pause_events[thread_id] = threading.Event()
+            return self._pause_events[thread_id]
+
+    def request_pause(self, thread_id):
+        if not thread_id:
+            return False
+        self._get_pause_event(thread_id).set()
+        return True
+
+    def clear_pause(self, thread_id):
+        if not thread_id:
+            return
+        with self._pause_lock:
+            event = self._pause_events.get(thread_id)
+            if event:
+                event.clear()
+
+    def is_pause_requested(self, thread_id):
+        if not thread_id:
+            return False
+        return self._get_pause_event(thread_id).is_set()
+
+    def pause_aware_node(self, node_name, node):
+        def wrapped_node(state, config=None):
+            config = config or {}
+            thread_id = (
+                config.get("configurable", {}).get("thread_id")
+                or state.get("thread_id")
+            )
+            pause_requested = self.is_pause_requested(thread_id) if thread_id else False
+            print(
+                f"\n[NODE START] {node_name}\n"
+                f"[THREAD ID] {thread_id}\n"
+                f"[PAUSE REQUESTED] {pause_requested}"
+            )
+            if pause_requested:
+                print(f"[INTERRUPTING] {node_name}")
+                interrupt({"type": "pause", "thread_id": thread_id, "node": node_name})
+                print(f"[RESUMED] {node_name}")
+            result = node(state)
+            print(f"[NODE COMPLETE] {node_name}")
+            return result
+        return wrapped_node
+
+    def build_agent(self, model_name=None):
+        return _build_agent(self.normalize_model_name(model_name))
+
+    def get_agent(self, model_name=None):
+        selected_model = self.normalize_model_name(model_name)
+        if selected_model not in self._agent_cache:
+            self._agent_cache[selected_model] = self.build_agent(selected_model)
+        return self._agent_cache[selected_model]
+
+
+_AGENT_RUNTIME = ResearchAgentRuntime()
+_PAUSE_EVENTS = _AGENT_RUNTIME._pause_events
+_AGENT_CACHE = _AGENT_RUNTIME._agent_cache
+
+
 def normalize_model_name(model_name=None):
-    # Replace invalid choices before creating the model client.
-    if not model_name:
-        return DEFAULT_MODEL
-    model_name = model_name.strip()
-    if model_name not in ALLOWED_MODELS:
-        return DEFAULT_MODEL
-    return model_name
-
-
-_PAUSE_EVENTS = {}
-# Protect pause events from concurrent requests.
-_PAUSE_LOCK = threading.Lock()
+    return _AGENT_RUNTIME.normalize_model_name(model_name)
 
 
 def _get_pause_event(thread_id):
-    # Reuse the same pause event throughout each conversation.
-    with _PAUSE_LOCK:
-        if thread_id not in _PAUSE_EVENTS:
-            _PAUSE_EVENTS[thread_id] = threading.Event()
-        return _PAUSE_EVENTS[thread_id]
+    return _AGENT_RUNTIME._get_pause_event(thread_id)
 
 
 def request_pause(thread_id):
-    # Avoid pausing every conversation when the ID is missing.
-    if not thread_id:
-        return False
-    _get_pause_event(thread_id).set()
-    return True
+    return _AGENT_RUNTIME.request_pause(thread_id)
 
 
 def clear_pause(thread_id):
-    # Do nothing when there is no conversation ID to resume.
-    if not thread_id:
-        return
-    with _PAUSE_LOCK:
-        event = _PAUSE_EVENTS.get(thread_id)
-        if event:
-            event.clear()
+    return _AGENT_RUNTIME.clear_pause(thread_id)
 
 
 def is_pause_requested(thread_id):
-    # A missing ID must not pause another conversation.
-    if not thread_id:
-        return False
-    return _get_pause_event(thread_id).is_set()
+    return _AGENT_RUNTIME.is_pause_requested(thread_id)
 
 
 def pause_aware_node(node_name, node):
-    # Check for pause requests before each graph step.
-    def wrapped_node(state, config=None):
-        config = config or {}
-        thread_id = (
-            config.get("configurable", {}).get("thread_id")
-            or state.get("thread_id")
-        )
-        pause_requested = is_pause_requested(thread_id) if thread_id else False
-        print(
-            f"\n[NODE START] {node_name}\n"
-            f"[THREAD ID] {thread_id}\n"
-            f"[PAUSE REQUESTED] {pause_requested}"
-        )
-        if pause_requested:
-            print(f"[INTERRUPTING] {node_name}")
-            interrupt({"type": "pause", "thread_id": thread_id, "node": node_name})
-            print(f"[RESUMED] {node_name}")
-        result = node(state)
-        print(f"[NODE COMPLETE] {node_name}")
-        return result
-
-    return wrapped_node
+    return _AGENT_RUNTIME.pause_aware_node(node_name, node)
 
 
-def build_agent(model_name):
+def _build_agent(model_name):
     # Use one selected model throughout the compiled workflow.
     selected_model = normalize_model_name(model_name)
 
@@ -148,7 +177,7 @@ def build_agent(model_name):
         api_key=os.getenv("OPENROUTER_API_KEY"), # type: ignore
         base_url="https://openrouter.ai/api/v1",
         temperature=0.3,
-        max_completion_tokens=65536,
+        max_completion_tokens=131072,
         extra_body={
             "models": [f for f in MODEL_FALLBACKS if f != selected_model][:3]
         },
@@ -308,6 +337,10 @@ def build_agent(model_name):
         if status == "follow_up_question":
             # Retrieve evidence for the follow-up question.
             return "retriever_agent"
+        # Answer a general question that interrupted paper selection, such as
+        # asking for a saved personal fact instead of choosing a paper.
+        if status == "general_follow_up" or next_agent == "combined_answer":
+            return "combined_answer"
         # Reclassify when the user changes the topic.
         if status == "new_query_handoff" or next_agent == "supervisor":
             # Reclassify the new topic.
@@ -322,6 +355,7 @@ def build_agent(model_name):
         {
             "freshness_agent": "freshness_agent",
             "retriever_agent": "retriever_agent",
+            "combined_answer": "combined_answer",
             "supervisor": "supervisor",
             END: END,
         },
@@ -415,12 +449,9 @@ def build_agent(model_name):
     return workflow.compile(checkpointer=checkpointer)
 
 
-_AGENT_CACHE = {}
+def build_agent(model_name=None):
+    return _AGENT_RUNTIME.build_agent(model_name)
 
 
 def get_agent(model_name=None):
-    # Reuse each model's graph instead of rebuilding it for every request.
-    selected_model = normalize_model_name(model_name)
-    if selected_model not in _AGENT_CACHE:
-        _AGENT_CACHE[selected_model] = build_agent(selected_model)
-    return _AGENT_CACHE[selected_model]
+    return _AGENT_RUNTIME.get_agent(model_name)

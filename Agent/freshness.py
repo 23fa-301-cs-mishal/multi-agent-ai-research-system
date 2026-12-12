@@ -1,3 +1,5 @@
+
+from Agent.node import AgentNode
 import json
 import re
 from typing import Any
@@ -274,9 +276,23 @@ def search_openalex(topic, limit):
     return papers
 
 
-def create_freshness_search_node(query_expansion):
+class FreshnessAgent(AgentNode):
+    """Share query-expansion dependency handling for freshness workflow steps."""
+
+    def __init__(self, name, query_expansion, llm=None):
+        dependencies = {"query_expansion": query_expansion}
+        if llm is not None:
+            dependencies["llm"] = llm
+        super().__init__(name, **dependencies)
+
+
+class FreshnessSearchAgent(FreshnessAgent):
+    def __init__(self, query_expansion):
+        super().__init__("freshness_search", query_expansion)
+
     # Find candidate papers before asking the user which ones to process.
-    def freshness_search_node(state):
+    def __call__(self, state):
+        query_expansion = self._dependencies["query_expansion"]
         # Mark the start of paper discovery.
         print("\n========== FRESHNESS SEARCH ==========")
         # Use the resolved topic, with the original user message as a fallback.
@@ -449,7 +465,8 @@ def create_freshness_search_node(query_expansion):
             "messages": [AIMessage(content=paper_list_message)],
         }
 
-    return freshness_search_node
+def create_freshness_search_node(query_expansion):
+    return FreshnessSearchAgent(query_expansion)
 
 
 def interpret_paper_selection(llm, papers, user_message):
@@ -523,10 +540,13 @@ Classify and return JSON only.
     return normalized
 
 
-def create_freshness_selection_node(llm, query_expansion):
+class FreshnessSelectionAgent(FreshnessAgent):
+    def __init__(self, llm, query_expansion):
+        super().__init__("freshness_selection", query_expansion, llm)
 
     # Wait for the user to choose papers before processing them.
-    def freshness_selection_node(state):
+    def __call__(self, state):
+        llm = self._dependencies["llm"]
         # Mark the start of user paper selection.
         print("\n========== FRESHNESS SELECTION ==========")
         # Load the candidates produced by paper discovery.
@@ -981,4 +1001,5 @@ def create_freshness_selection_node(llm, query_expansion):
             "messages": [AIMessage(content=completion_message)],
         }
 
-    return freshness_selection_node
+def create_freshness_selection_node(llm, query_expansion):
+    return FreshnessSelectionAgent(llm, query_expansion)

@@ -7,24 +7,43 @@ from typing import Generator
 
 class AuthExpired(Exception):
     """Raised when the backend returns 401."""
-    pass
+
+    def get_message(self) -> str:
+        """Return a user-facing message for an expired or invalid session."""
+        return "Your session has expired or is no longer valid. Please sign in again."
 
 
 class ResearchlyClient:
     def __init__(self, base_url="http://127.0.0.1:8000", token=None):
-        self.base_url = base_url.rstrip("/")
-        self.token = token
-        self.max_retries = 8
-        self.retry_delays = (1, 2, 3, 4, 5, 5, 5, 5)
+        self._base_url = base_url.rstrip("/")
+        self._token = token
+        self._max_retries = 8
+        self._retry_delays = (1, 2, 3, 4, 5, 5, 5, 5)
+
+    @property
+    def base_url(self):
+        return self._base_url
+
+    @property
+    def token(self):
+        return self._token
+
+    @property
+    def max_retries(self):
+        return self._max_retries
+
+    @property
+    def retry_delays(self):
+        return self._retry_delays
 
     # ── auth helpers ──────────────────────────────────────────
     def _headers(self):
-        if self.token:
-            return {"Authorization": f"Bearer {self.token}"}
+        if self._token:
+            return {"Authorization": f"Bearer {self._token}"}
         return {}
 
     def set_token(self, token):
-        self.token = token
+        self._token = token
 
     @staticmethod
     def _is_unauthorized(r):
@@ -40,7 +59,7 @@ class ResearchlyClient:
         return {"error": msg}
 
     # ── auth methods ──────────────────────────────────────────
-    def signup(self, email, password, name=None):
+    def signup_request(self, email, password, name=None):
         try:
             r = requests.post(
                 f"{self.base_url}/auth/signup",
@@ -53,7 +72,7 @@ class ResearchlyClient:
         except Exception as e:
             return {"error": str(e)}
 
-    def login(self, email, password):
+    def login_request(self, email, password):
         try:
             r = requests.post(
                 f"{self.base_url}/auth/login",

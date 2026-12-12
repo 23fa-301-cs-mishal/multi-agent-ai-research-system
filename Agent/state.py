@@ -68,9 +68,13 @@ class ToolExecution(TypedDict, total=False):
 class ResearchState(MessagesState, total=False):
 
     # Keep conversation identity and the user's wording for follow-ups.
-    user_id: str
+    user_id: int
+    user_memory: str
     thread_id: str
     user_message: str
+    conversation_history: list[dict[str, str]]
+    prior_report_context: str
+    pending_paper_query: str
     query: str
     original_query: str
     retrieval_query: str
@@ -85,6 +89,7 @@ class ResearchState(MessagesState, total=False):
     next_agent: str
     workflow_status: str
     output_mode: str
+    related_to_previous_research: bool
 
     # Keep evidence separate from the final answer.
     combined_evidence_context: str
@@ -103,6 +108,7 @@ class ResearchState(MessagesState, total=False):
     # Keep paper choices when the workflow pauses for the user.
     research_papers: list[ResearchPaper]
     selected_papers: list[ResearchPaper]
+    requested_paper_numbers: list[int]
     requested_paper_count: int
 
     processed_papers: list[dict[str, Any]]

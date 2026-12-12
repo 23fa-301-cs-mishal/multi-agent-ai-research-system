@@ -1,3 +1,5 @@
+
+from Agent.node import AgentNode
 import json
 import re
 import math
@@ -399,10 +401,12 @@ Do not include Markdown fences or additional text.
 
 
 # Create the report-review node using the configured language model.
-def create_critic_node(llm):
-
+class CriticAgent(AgentNode):
+    def __init__(self, llm):
+        super().__init__("critic", llm=llm)
     # Review reports and report when the evaluation cannot be completed.
-    def critic_agent_node(state: ResearchState) -> dict:
+    def __call__(self, state: ResearchState) -> dict:
+        llm = self._dependencies["llm"]
         # Mark the start of the report review.
         print("\n========== CRITIC AGENT STARTED ==========")
 
@@ -816,5 +820,5 @@ Parsing/validation error:
             "quality_target_met": report_approved,
         }
 
-    # Give the graph the state-processing function created above.
-    return critic_agent_node
+def create_critic_node(llm):
+    return CriticAgent(llm)

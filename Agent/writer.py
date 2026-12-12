@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+
+from Agent.node import AgentNode
 from typing import Any
 import json
 import re
@@ -513,10 +515,12 @@ def _stream_llm_to_report(llm_with_cap, messages, progress_every=200):
     return "".join(pieces).strip()
 
 
-def create_writer_node(llm):
-
+class WriterAgent(AgentNode):
+    def __init__(self, llm):
+        super().__init__("writer", llm=llm)
     # Check that the question and sources are available before writing.
-    def writer_agent_node(state: ResearchState) -> dict:
+    def __call__(self, state: ResearchState) -> dict:
+        llm = self._dependencies["llm"]
         # Mark the start of report generation.
         print("\n========== WRITER AGENT STARTED ==========")
 
@@ -908,4 +912,5 @@ Return the complete report only.
             "error": "",
         }
 
-    return writer_agent_node
+def create_writer_node(llm):
+    return WriterAgent(llm)
