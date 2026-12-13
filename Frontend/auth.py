@@ -12,7 +12,7 @@ if _PROJECT_ROOT not in sys.path:
 
 import re
 import streamlit as st
-from Frontend.auth_session import AuthSession
+from Frontend.auth_service import FrontendAuthService
 from Frontend.research_user import ResearchUser
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -111,13 +111,7 @@ footer {
 # Public entry points and form handlers
 # ----------------------------------------------------------
 
-def _as_user(client_or_user) -> ResearchUser:
-    if isinstance(client_or_user, ResearchUser):
-        return client_or_user
-    return ResearchUser(client=client_or_user)
-
-
-def _render_login_form(user: ResearchUser) -> None:
+def _render_login_form(auth_service: FrontendAuthService) -> None:
     with st.form("login_form", clear_on_submit=False):
         email = st.text_input(
             "Email",
@@ -151,7 +145,7 @@ def _render_login_form(user: ResearchUser) -> None:
 
     with st.spinner("Signing in..."):
         try:
-            result = user.login(email, password)
+            result = auth_service.login(email, password)
         except Exception as exc:
             _show_error(str(exc))
             return
@@ -165,7 +159,7 @@ def _render_login_form(user: ResearchUser) -> None:
         )
 
 
-def _render_signup_form(user: ResearchUser) -> None:
+def _render_signup_form(auth_service: FrontendAuthService) -> None:
     with st.form("signup_form", clear_on_submit=False):
         name = st.text_input(
             "Name",
@@ -219,7 +213,7 @@ def _render_signup_form(user: ResearchUser) -> None:
 
     with st.spinner("Creating account..."):
         try:
-            result = user.signup(email, password, name or None)
+            result = auth_service.signup(email, password, name or None)
         except Exception as exc:
             _show_error(str(exc))
             return
@@ -233,9 +227,8 @@ def _render_signup_form(user: ResearchUser) -> None:
         )
 
 
-def render_auth(client) -> bool:
-    user = _as_user(client)
-    AuthSession.initialize()
+def render_auth(auth_service: FrontendAuthService) -> bool:
+    auth_service.initialize_session()
 
     page = st.query_params.get("auth_page")
     if page == "signup":
@@ -276,7 +269,7 @@ def render_auth(client) -> bool:
                 """,
                 unsafe_allow_html=True,
             )
-            _render_login_form(user)
+            _render_login_form(auth_service)
             st.markdown(
                 """
                 <div style="
@@ -305,7 +298,7 @@ def render_auth(client) -> bool:
                 """,
                 unsafe_allow_html=True,
             )
-            _render_signup_form(user)
+            _render_signup_form(auth_service)
             st.markdown(
                 """
                 <div style="
@@ -323,16 +316,18 @@ def render_auth(client) -> bool:
                 unsafe_allow_html=True,
             )
 
-    return AuthSession.is_authenticated()
+    return auth_service.is_authenticated()
 
 
-def render_logout_sidebar(user=None) -> None:
-    user = _as_user(user)
+def render_logout_sidebar(
+    auth_service: FrontendAuthService,
+    user: ResearchUser,
+) -> None:
     label = user.email or user.name or ""
 
     if label:
         st.caption(f"Signed in as **{label}**")
 
     if st.button("Log out", use_container_width=True):
-        user.logout()
+        auth_service.logout()
         st.rerun()

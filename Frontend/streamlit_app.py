@@ -1,18 +1,20 @@
-
 import json
 import re
+import sys
+import time
 import uuid
+from pathlib import Path
+
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
 
 import streamlit as st
 
-from streamlit_client import ResearchlyClient
-from auth import (render_auth,render_logout_sidebar)
+from Frontend.auth import render_auth, render_logout_sidebar
+from Frontend.auth_service import FrontendAuthService
 from Frontend.research_user import ResearchUser
-
-from Frontend.auth_session import AuthSession
-
-from streamlit_client import AuthExpired
-
+from Frontend.streamlit_client import AuthExpired, ResearchlyClient
 
 st.set_page_config(
     page_title="Researchly",
@@ -311,23 +313,22 @@ st.markdown(SLATE_CSS, unsafe_allow_html=True)
 # AUTHENTICATION
 # =========================================================
 
-AuthSession.initialize()
+auth_service = FrontendAuthService.from_streamlit()
+auth_service.initialize_session()
 
-if not AuthSession.is_authenticated():
+if not auth_service.is_authenticated():
     auth_notice = st.session_state.pop("auth_notice", None)
     if auth_notice:
         st.warning(auth_notice)
-    render_auth(ResearchlyClient())
+    render_auth(auth_service)
     st.stop()
 
-client = ResearchlyClient(token=st.session_state.token)
+client = auth_service.client
 session_user = st.session_state.get("user") or {}
-current_user = ResearchUser(
-    client=client,
-    id=session_user.get("id"),
-    email=session_user.get("email"),
-    name=session_user.get("name"),
-    created_at=session_user.get("created_at"),
+current_user = ResearchUser.from_dict(
+    session_user,
+    client,
+    selected_model=st.session_state.get("model"),
 )
 
 
@@ -366,17 +367,31 @@ def load_history(thread_id):
             "role": m.get("role", "assistant"),
             "content": text,
             "details": details,
+            "report_content": m.get("report_content"),
         })
 
     return out
 
 
-def add_message(role, content, details=None):
+def add_message(role, content, details=None, report_content=None):
     st.session_state.messages.append({
         "role": role,
         "content": content,
         "details": details,
+        "report_content": report_content,
     })
+
+
+def begin_workflow():
+    st.session_state.workflow_running = True
+    st.session_state.workflow_paused = False
+
+
+def begin_resume():
+    st.session_state.workflow_running = True
+    st.session_state.workflow_paused = False
+    st.session_state._resume_was_paused = True
+    st.session_state.resume_requested = True
 
 
 def render_retrieval_details(details):
@@ -478,47 +493,46 @@ def render_retrieval_details(details):
             st.divider()
 
 
-def render_download_dropdown(key_suffix):
-    state_key = f"dl_choice_{key_suffix}"
+def render_report_download_dropdown(key_suffix, report_content):
+    state_key = f"report_dl_choice_{key_suffix}"
 
     if state_key not in st.session_state:
-        st.session_state[state_key] = "—"
+        st.session_state[state_key] = "None"
 
     choice = st.selectbox(
-        "Download conversation as",
-        options=["—", "Markdown (.md)", "LaTeX (.tex)"],
+        "Download research report as",
+        options=["None", "Markdown (.md)", "LaTeX (.tex)"],
         key=state_key,
         label_visibility="collapsed",
     )
 
-    if choice == "—":
+    if choice == "None":
         return
 
     fmt = "md" if "Markdown" in choice else "latex"
 
-    with st.spinner("Preparing download..."):
-        result = current_user.download_conversation(
+    with st.spinner("Preparing report download..."):
+        result = current_user.download_report(
             st.session_state.thread_id,
             fmt,
             model=st.session_state.model,
+            report_content=report_content,
         )
 
     if not result:
-        st.error("No conversation available to download.")
-        st.session_state[state_key] = "—"
+        st.error("No research report is available in this conversation.")
+        st.session_state[state_key] = "None"
         return
 
     data, fname = result
-
     st.download_button(
-        label=f"💾 Save {fname}",
+        label=f"Save {fname}",
         data=data,
         file_name=fname,
         mime="text/plain",
-        key=f"save_{key_suffix}",
+        key=f"save_report_{key_suffix}",
     )
-
-    st.session_state[state_key] = "—"
+    st.session_state[state_key] = "None"
 
 
 def render_chat():
@@ -535,7 +549,10 @@ def render_chat():
                 render_retrieval_details(msg["details"])
 
             if role == "assistant" and msg.get("content", "").strip():
-                render_download_dropdown(f"msg_{i}")
+                if msg.get("report_content"):
+                    render_report_download_dropdown(
+                        f"msg_{i}", msg["report_content"]
+                    )
 
 
 def _format_node_extra(node_update):
@@ -611,12 +628,50 @@ for k, v in defaults.items():
 
 try:
 
-    # Reload history from server if messages empty (e.g. after refresh)
+    # Reload history and workflow controls after a browser refresh or thread switch.
     if not st.session_state.messages and st.session_state.thread_id:
         history = load_history(st.session_state.thread_id)
-
         if history:
             st.session_state.messages = history
+
+    # Always sync from the backend so refresh / restart / thread switch
+    # restores the true pending state for this thread.
+    thread_id = st.session_state.thread_id
+    status = current_user.workflow_status(
+        thread_id,
+        model=st.session_state.model,
+    )
+    if not status.get("error"):
+        st.session_state.workflow_paused = bool(status.get("paused"))
+        st.session_state.awaiting_paper_selection = bool(
+            status.get("awaiting_paper_selection")
+        )
+        if (
+            st.session_state.workflow_paused
+            or st.session_state.awaiting_paper_selection
+        ):
+            st.session_state.workflow_running = False
+        elif status.get("active"):
+            st.session_state.workflow_running = True
+
+        # The pause notice is persisted with the conversation. Use it as a
+        # recovery signal if the saved graph snapshot lacks its interrupt
+        # payload, but never replace a run the backend reports as active.
+        latest_assistant_text = next(
+            (
+                str(message.get("content") or "")
+                for message in reversed(st.session_state.messages)
+                if message.get("role") == "assistant"
+            ),
+            "",
+        )
+        if (
+            not status.get("active")
+            and not st.session_state.awaiting_paper_selection
+            and "Click Resume to continue" in latest_assistant_text
+        ):
+            st.session_state.workflow_paused = True
+            st.session_state.workflow_running = False
 
 
     # =========================================================
@@ -670,34 +725,89 @@ try:
 
         with c_pause:
             if st.button(
-                "⏸ Pause",
+                "Pause",
                 use_container_width=True,
                 disabled=not (
                     st.session_state.workflow_running
                     and not st.session_state.workflow_paused
                 ),
             ):
-                current_user.pause(st.session_state.thread_id)
-                st.info("Pause requested.")
+                pause_result = current_user.pause(st.session_state.thread_id)
+                if not pause_result.get("success"):
+                    st.error(
+                        pause_result.get("message", "Could not pause workflow.")
+                    )
+                else:
+                    deadline = time.monotonic() + 620
+                    with st.spinner(
+                        "Waiting for the current agent step to finish..."
+                    ):
+                        while time.monotonic() < deadline:
+                            status = current_user.workflow_status(
+                                st.session_state.thread_id,
+                                model=st.session_state.model,
+                            )
+                            if status.get("error"):
+                                st.error(status["error"])
+                                break
+                            if status.get("paused") and not status.get("active"):
+                                st.session_state.workflow_paused = True
+                                st.session_state.workflow_running = False
+                                st.session_state.messages = load_history(
+                                    st.session_state.thread_id
+                                )
+                                st.info("Workflow paused. Click Resume to continue.")
+                                break
+                            if status.get("awaiting_paper_selection"):
+                                st.session_state.awaiting_paper_selection = True
+                                st.session_state.workflow_running = False
+                                st.session_state.messages = load_history(
+                                    st.session_state.thread_id
+                                )
+                                break
+                            if not status.get("active"):
+                                st.session_state.workflow_running = False
+                                st.session_state.messages = load_history(
+                                    st.session_state.thread_id
+                                )
+                                st.info(
+                                    "The workflow finished before it reached "
+                                    "the pause checkpoint."
+                                )
+                                break
+                            time.sleep(0.5)
+                        else:
+                            st.warning(
+                                "The current agent step is still running. "
+                                "The pause request will take effect at its "
+                                "next checkpoint."
+                            )
 
         with c_resume:
-            if st.button(
-                "▶ Resume",
+            st.button(
+                "Resume",
                 use_container_width=True,
                 disabled=not st.session_state.workflow_paused,
-            ):
-                with st.chat_message("assistant", avatar="🤖"):
+                on_click=begin_resume,
+            )
+            if st.session_state.pop("resume_requested", False):
+                paused_now = bool(
+                    st.session_state.pop("_resume_was_paused", False)
+                )
+                awaiting_now = False
+                with st.chat_message("assistant", avatar="\U0001F916"):
                     status_ph = st.empty()
                     node_ph = st.empty()
                     content_ph = st.empty()
 
                     buffer = ""
                     details_payload = None
+                    report_content_payload = None
                     error_text = None
 
                     status_ph.markdown(
                         f"<span class='status-pill run'>"
-                        f"<span class='agent-spinner'></span>Resuming…</span>",
+                        f"<span class='agent-spinner'></span>Resuming...</span>",
                         unsafe_allow_html=True,
                     )
 
@@ -714,6 +824,17 @@ try:
                             node = ne.get("node") or ""
                             _render_node_pill(node_ph, node, ne)
 
+                        if event.get("status") == "paused":
+                            paused_now = True
+                            buffer = event.get("message", "") or buffer
+                            break
+
+                        if event.get("status") == "awaiting_paper_selection":
+                            awaiting_now = True
+                            paused_now = False
+                            buffer = event.get("message", "") or buffer
+                            break
+
                         tok = event.get("token")
                         if tok is not None:
                             buffer += tok
@@ -721,6 +842,9 @@ try:
 
                         if event.get("retrieval_details"):
                             details_payload = event["retrieval_details"]
+
+                        if event.get("report_content"):
+                            report_content_payload = event["report_content"]
 
                         if event.get("error"):
                             error_text = event["error"]
@@ -735,6 +859,18 @@ try:
                     if error_text:
                         content_ph.error(f"Error: {error_text}")
                         add_message("assistant", f"Error: {error_text}")
+                        current_status = current_user.workflow_status(
+                            st.session_state.thread_id,
+                            model=st.session_state.model,
+                        )
+                        if not current_status.get("error"):
+                            paused_now = bool(current_status.get("paused"))
+                            st.session_state.awaiting_paper_selection = bool(
+                                current_status.get("awaiting_paper_selection")
+                            )
+                            st.session_state.workflow_running = bool(
+                                current_status.get("active")
+                            )
                     else:
                         if buffer:
                             content_ph.markdown(buffer)
@@ -742,12 +878,16 @@ try:
                             "assistant",
                             buffer or "Resumed.",
                             details_payload,
+                            report_content_payload,
                         )
                         if details_payload:
                             render_retrieval_details(details_payload)
 
-                st.session_state.workflow_paused = False
-                st.session_state.workflow_running = False
+                st.session_state.workflow_paused = paused_now
+                if not error_text:
+                    st.session_state.awaiting_paper_selection = awaiting_now
+                    st.session_state.workflow_running = False
+                st.session_state.active_node = ""
                 st.rerun()
 
         if st.session_state.awaiting_paper_selection:
@@ -791,7 +931,7 @@ try:
         # =====================================================
 
         st.divider()
-        render_logout_sidebar(current_user)
+        render_logout_sidebar(auth_service, current_user)
 
 
     # =========================================================
@@ -897,6 +1037,7 @@ try:
         placeholder,
         accept_file="multiple",
         file_type=["pdf", "docx", "txt", "md", "py", "csv"],
+        on_submit=begin_workflow,
     )
 
 
@@ -973,13 +1114,14 @@ try:
                 st.session_state.workflow_running = True
                 st.session_state.node_trail = []
 
-                with st.chat_message("assistant", avatar="🤖"):
+                with st.chat_message("assistant", avatar="\U0001F916"):
                     status_ph = st.empty()
                     node_ph = st.empty()
                     content_ph = st.empty()
 
                     buffer = ""
                     details_payload = None
+                    report_content_payload = None
                     error_text = None
                     awaiting_now = False
                     paused_now = False
@@ -991,11 +1133,24 @@ try:
                         unsafe_allow_html=True,
                     )
 
-                    for event in current_user.resume(
-                        st.session_state.thread_id,
-                        resume_value=prompt,
-                        model=st.session_state.model,
-                    ):
+                    selected_urls = [
+                        url.rstrip(".,;:!?)]}")
+                        for url in re.findall(r"https?://[^\s,]+", prompt)
+                    ]
+                    resume_events = (
+                        current_user.select_urls(
+                            st.session_state.thread_id,
+                            selected_urls,
+                            model=st.session_state.model,
+                        )
+                        if selected_urls
+                        else current_user.resume(
+                            st.session_state.thread_id,
+                            resume_value=prompt,
+                            model=st.session_state.model,
+                        )
+                    )
+                    for event in resume_events:
                         if not isinstance(event, dict):
                             continue
 
@@ -1032,6 +1187,9 @@ try:
                         if event.get("retrieval_details"):
                             details_payload = event["retrieval_details"]
 
+                        if event.get("report_content"):
+                            report_content_payload = event["report_content"]
+
                         if event.get("error"):
                             error_text = event["error"]
                             break
@@ -1052,6 +1210,7 @@ try:
                             "assistant",
                             buffer or "Done.",
                             details_payload,
+                            report_content_payload,
                         )
                         if details_payload:
                             render_retrieval_details(details_payload)
@@ -1070,13 +1229,14 @@ try:
             st.session_state.workflow_running = True
             st.session_state.node_trail = []
 
-            with st.chat_message("assistant", avatar="🤖"):
+            with st.chat_message("assistant", avatar="\U0001F916"):
                 status_ph = st.empty()
                 node_ph = st.empty()
                 content_ph = st.empty()
 
                 buffer = ""
                 details_payload = None
+                report_content_payload = None
                 error_text = None
                 awaiting_now = False
                 paused_now = False
@@ -1129,6 +1289,9 @@ try:
                     if event.get("retrieval_details"):
                         details_payload = event["retrieval_details"]
 
+                    if event.get("report_content"):
+                        report_content_payload = event["report_content"]
+
                     if event.get("rejected_papers"):
                         st.session_state.rejected_papers = (
                             event["rejected_papers"]
@@ -1159,6 +1322,7 @@ try:
                         "assistant",
                         buffer or "Done.",
                         details_payload,
+                        report_content_payload,
                     )
 
                     if details_payload:
@@ -1177,6 +1341,6 @@ try:
 
 except AuthExpired as error:
     auth_notice = error.get_message()
-    current_user.logout()
+    auth_service.logout()
     st.session_state["auth_notice"] = auth_notice
     st.rerun()

@@ -3,6 +3,8 @@ import requests
 import pymupdf
 import re
 
+from Agent.node import PauseController
+
 # here max  pdf file size allowed is 50MB
 MAX_PDF_SIZE = 50 * 1024 * 1024
 
@@ -61,10 +63,11 @@ def download_and_extract_pdf(pdf_url: str) -> dict | None:
 
     try:
         # send a get request to download the pdf from the given url. here streaming will avoid loading the whole file into memory before checking the size
+        PauseController.pause_checkpoint()
         with requests.get(
             pdf_url,
             headers=HEADERS,
-            timeout=(15, 90),
+            timeout=(5, 5),
             stream=True,
             allow_redirects=True
         ) as response:
@@ -86,6 +89,7 @@ def download_and_extract_pdf(pdf_url: str) -> dict | None:
             pdf_bytes = bytearray()
              # now download the pdf in small parts.
             for chunk in response.iter_content(chunk_size=8192):
+                PauseController.pause_checkpoint()
                 # Ignore empty chunks if they come
                 if not chunk:
                     continue
@@ -96,6 +100,7 @@ def download_and_extract_pdf(pdf_url: str) -> dict | None:
                     print("Rejected: PDF exceeds 50 MB.")
                     return None
 
+            PauseController.pause_checkpoint()
             # now verify that the downloaded file is actually a PDF
             # The PDF signature should begin with %PDF-
             if not bytes(pdf_bytes[:1024]).lstrip().startswith(b"%PDF-"):
@@ -117,6 +122,7 @@ def download_and_extract_pdf(pdf_url: str) -> dict | None:
                 extracted_pages = []
                 # now iterate through every page in the pdf
                 for page in document:
+                    PauseController.pause_checkpoint()
                      # extract plain text from the current page
                     page_text = page.get_text("text")
                     # Only keep valid non-empty page content

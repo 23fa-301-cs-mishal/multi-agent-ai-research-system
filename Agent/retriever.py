@@ -1,7 +1,6 @@
 
-from Agent.node import AgentNode
+from Agent.node import AgentNode, PauseController
 import re
-from typing import Any
 
 import Tools.academic_rag as academic_rag
 
@@ -17,411 +16,328 @@ from Tools.agent_tools import (
 from Tools.query_expansion import reset_query_expansion_count
 
 
-def get_metadata(paper):
-    # Handle both wrapped and flat paper records.
-    return paper.get("metadata") or paper
-
-
-def normalize_doi(doi):
-    # Normalize DOI values so records can be matched.
-    if not doi:
-        return ""
-    doi = str(doi).strip().lower()
-    for prefix in (
-        "https://doi.org/", "http://doi.org/",
-        "https://dx.doi.org/", "http://dx.doi.org/", "doi:",
-    ):
-        if doi.startswith(prefix):
-            doi = doi[len(prefix):]
-            break
-    return doi.rstrip("/")
-
-
-def get_paper_identity(metadata):
-    # Use stable IDs to avoid duplicates when titles differ.
-    openalex_id = metadata.get("openalex_id")
-    if openalex_id:
-        return f"openalex:{str(openalex_id).strip().lower()}"
-    doi = normalize_doi(metadata.get("doi"))
-    if doi:
-        return f"doi:{doi}"
-    paper_id = metadata.get("paper_id")
-    if paper_id:
-        return str(paper_id)
-    return str(metadata.get("title") or "").strip().lower()
-
-
-def build_original_metadata_map(state):
-    # Keep search metadata when retrieval results only include IDs.
-    metadata_map = {}
-    papers = (
-        (state.get("selected_papers") or [])
-        + (state.get("processed_papers") or [])
-    )
-    for paper in papers:
-        if not isinstance(paper, dict):
-            continue
-        metadata = get_metadata(paper)
-        identity = get_paper_identity(metadata)
-        if identity:
-            metadata_map[identity] = dict(metadata)
-        doi = normalize_doi(metadata.get("doi"))
-        if doi:
-            metadata_map[f"doi:{doi}"] = dict(metadata)
-        openalex_id = metadata.get("openalex_id")
-        if openalex_id:
-            metadata_map[
-                f"openalex:{str(openalex_id).strip().lower()}"
-            ] = dict(metadata)
-    return metadata_map
-
-
-def get_original_metadata(paper_statistics, metadata_map):
-    # Try multiple IDs because stored records may omit some fields.
-    paper_id = str(paper_statistics.get("paper_id") or "")
-    if paper_id in metadata_map:
-        return dict(metadata_map[paper_id])
-    doi = normalize_doi(paper_statistics.get("doi"))
-    if doi and f"doi:{doi}" in metadata_map:
-        return dict(metadata_map[f"doi:{doi}"])
-    openalex_id = paper_statistics.get("openalex_id")
-    if openalex_id:
-        key = f"openalex:{str(openalex_id).strip().lower()}"
-        if key in metadata_map:
-            return dict(metadata_map[key])
-    return {}
-
-
-def get_selected_extraction_urls(state):
-    # Search only papers the user selected.
-    processed_papers = state.get("processed_papers", []) or []
-    urls = []
-    for paper in processed_papers:
-        metadata = get_metadata(paper)
-        url = metadata.get("extraction_pdf_url")
-        if url and isinstance(url, str):
-            url = url.strip()
-            if url and url not in urls:
-                urls.append(url)
-    return urls
-
-
-def merge_unique_papers(existing, additions):
-    merged = []
-    seen = set()
-    for paper in list(existing or []) + list(additions or []):
-        if not isinstance(paper, dict):
-            continue
-        identity = get_paper_identity(get_metadata(paper))
-        if not identity or identity in seen:
-            continue
-        seen.add(identity)
-        merged.append(paper)
-    return merged
-
-
-def prepare_requested_papers(state):
-    requested_numbers = state.get("requested_paper_numbers") or []
-    if not requested_numbers:
-        return {}, ""
-
-    candidates = state.get("research_papers") or []
-    requested_papers = []
-    for value in requested_numbers:
-        if isinstance(value, bool):
-            continue
-        try:
-            number = int(value)
-        except (TypeError, ValueError):
-            continue
-        if 1 <= number <= len(candidates):
-            paper = candidates[number - 1]
-            if isinstance(paper, dict):
-                requested_papers.append(paper)
-
-    requested_papers = merge_unique_papers([], requested_papers)
-    if not requested_papers:
-        return {}, (
-            "I couldn't identify that paper in this conversation's earlier "
-            "candidate list. Please provide its title or DOI."
-        )
-
-    processed_papers = state.get("processed_papers") or []
-    processed_ids = {
-        get_paper_identity(get_metadata(paper))
-        for paper in processed_papers
-        if isinstance(paper, dict)
-    }
-    to_scrape = [
-        paper for paper in requested_papers
-        if get_paper_identity(get_metadata(paper)) not in processed_ids
-    ]
-
-    scraped_papers = []
-    ingestion_result = {}
-    if to_scrape:
-        try:
-            scrape_result = scrape_selected_papers.invoke(
-                {"papers": to_scrape}
-            )
-        except Exception as error:
-            return {}, (
-                "I couldn't retrieve the requested paper's full text, so I "
-                f"can't make a source-grounded comparison: {error}"
-            )
-        if not isinstance(scrape_result, dict):
-            return {}, "Paper scraping returned an invalid result."
-
-        scraped_papers = scrape_result.get("scraped_papers") or []
-        failed_papers = scrape_result.get("failed_papers") or []
-        if not isinstance(scraped_papers, list) or not isinstance(failed_papers, list):
-            return {}, "Paper scraping returned an invalid result."
-
-        if failed_papers or len(scraped_papers) != len(to_scrape):
-            failed_titles = [
-                str(failure.get("title") or "Unknown paper")
-                for failure in failed_papers
-                if isinstance(failure, dict)
-            ]
-            if not failed_titles:
-                scraped_ids = {
-                    get_paper_identity(get_metadata(paper))
-                    for paper in scraped_papers
-                    if isinstance(paper, dict)
-                }
-                failed_titles = [
-                    str(get_metadata(paper).get("title") or "Unknown paper")
-                    for paper in to_scrape
-                    if get_paper_identity(get_metadata(paper)) not in scraped_ids
-                ]
-            titles = ", ".join(failed_titles) or "the requested paper"
-            return {}, (
-                f"I couldn't extract full text for {titles}, so I can't "
-                "make a reliable comparison. Please choose another listed "
-                "paper or provide a readable PDF."
-            )
-
-        try:
-            ingestion_result = ingest_academic_papers.invoke(
-                {"scraped_papers": scraped_papers}
-            )
-        except Exception as error:
-            return {}, (
-                "The requested paper was scraped but couldn't be added to "
-                f"retrieval, so I can't compare its evidence: {error}"
-            )
-        if not isinstance(ingestion_result, dict):
-            return {}, "Paper ingestion returned an invalid result."
-
-        try:
-            failed_count = int(ingestion_result.get("failed", 0))
-            skipped_count = int(ingestion_result.get("skipped", 0))
-            processed_count = int(ingestion_result.get("processed", 0))
-        except (TypeError, ValueError):
-            return {}, "Paper ingestion returned invalid counts."
-        if failed_count or not (processed_count or skipped_count):
-            return {}, (
-                "The requested paper was scraped but its text could not be "
-                "indexed for comparison."
-            )
-
-    updated_selected = merge_unique_papers(
-        state.get("selected_papers") or [], requested_papers
-    )
-    updated_processed = merge_unique_papers(
-        processed_papers, scraped_papers
-    )
-    updated_ingested = dict(state.get("ingested_paper_chunks") or {})
-    updated_ingested.update(
-        ingestion_result.get("paper_chunk_counts") or {}
-    )
-    return {
-        "selected_papers": updated_selected,
-        "processed_papers": updated_processed,
-        "ingested_paper_chunks": updated_ingested,
-    }, ""
-
-
-def get_current_retrieval_data(query, thread_id):
-    # Ignore old statistics to keep concurrent conversations separate.
-    statistics = academic_rag.CURRENT_RETRIEVAL_STATISTICS
-    if not isinstance(statistics, dict):
-        return {}
-    thread_statistics = statistics.get(thread_id or "default", {})
-    if not isinstance(thread_statistics, dict):
-        return {}
-    if str(thread_statistics.get("query", "")).strip() != query.strip():
-        return {}
-    return thread_statistics
-
-
-def build_retrieved_papers(paper_statistics, metadata_map):
-    # Keep paper details and retrieval scores together for citations.
-    retrieved_papers = []
-    for paper in paper_statistics:
-        original_metadata = get_original_metadata(paper, metadata_map)
-        combined_metadata = dict(original_metadata)
-        combined_metadata.update({
-            "paper_id": paper.get("paper_id"),
-            "average_relevance_score": paper.get(
-                "average_relevance_score", paper.get("average_score", 0.0)
-            ),
-            "total_retrieved_chunks": paper.get("total_retrieved_chunks", 0),
-            "openalex_relevance_score": paper.get(
-                "openalex_relevance_score",
-                original_metadata.get("relevance_score", 0.0),
-            ),
-        })
-        for key in ("title", "authors", "year", "journal",
-                    "volume", "doi", "source_url"):
-            if key not in combined_metadata or not combined_metadata[key]:
-                combined_metadata[key] = paper.get(key)
-        retrieved_papers.append(combined_metadata)
-    return retrieved_papers
-
-
-def build_retrieved_chunks(chunk_statistics, retrieved_papers, thread_id):
-    # Keep each chunk linked to its paper and conversation.
-    papers_by_id = {
-        str(paper.get("paper_id")): paper
-        for paper in retrieved_papers if paper.get("paper_id")
-    }
-    retrieved_chunks = []
-    for chunk in chunk_statistics:
-        paper_id = str(chunk.get("paper_id") or "")
-        paper_metadata = papers_by_id.get(paper_id, {})
-        chunk_metadata = {
-            "chunk_id": chunk.get("chunk_id"),
-            "source": chunk.get("source_url"),
-            "thread_id": thread_id,
-            "paper_metadata": dict(paper_metadata),
-            "raw_cross_encoder_score": chunk.get("raw_cross_encoder_score"),
-            "normalized_score": chunk.get("normalized_score"),
-        }
-        retrieved_chunks.append({
-            "content": chunk.get("chunk_text", ""),
-            "metadata": chunk_metadata,
-            "relevance_score": float(chunk.get("normalized_score") or 0.0),
-        })
-    return retrieved_chunks
-
-
-def calculate_research_metrics(papers, chunks):
-    # Calculate quality metrics even when some source scores are missing.
-    total_papers = len(papers)
-    total_chunks = len(chunks)
-    paper_scores = []
-    for paper in papers:
-        score = paper.get(
-            "openalex_relevance_score", paper.get("relevance_score")
-        )
-        try:
-            if score is not None:
-                paper_scores.append(float(score))
-        except (TypeError, ValueError):
-            continue
-    chunk_scores = []
-    for chunk in chunks:
-        try:
-            chunk_scores.append(float(chunk.get("normalized_score") or 0.0))
-        except (TypeError, ValueError):
-            continue
-    papers_avg = sum(paper_scores) / len(paper_scores) if paper_scores else 0.0
-    chunks_avg = sum(chunk_scores) / len(chunk_scores) if chunk_scores else 0.0
-    paper_coverage = min(total_papers / 10, 1.0)
-    quality_score = 10 * (
-        0.4 * papers_avg + 0.4 * chunks_avg + 0.2 * paper_coverage
-    )
-    years = []
-    for paper in papers:
-        try:
-            year = int(paper.get("year") or 0)
-            if year > 0:
-                years.append(year)
-        except (TypeError, ValueError):
-            continue
-    year_range = f"{min(years)}–{max(years)}" if years else "Not available"
-    return {
-        "total_papers": total_papers,
-        "total_chunks": total_chunks,
-        "papers_avg": papers_avg,
-        "chunks_avg": chunks_avg,
-        "paper_coverage": paper_coverage,
-        "quality_score": quality_score,
-        "year_range": year_range,
-        "earliest_year": min(years) if years else None,
-        "latest_year": max(years) if years else None,
-    }
-
-
-def parse_collection_statistics(report):
-    # Read collection totals when the statistics report includes them.
-    result = {
-        "total_stored_chunks": None,
-        "total_unique_stored_papers": None,
-        "average_collection_openalex_score": None,
-    }
-    if not isinstance(report, str):
-        return result
-    patterns = {
-        "total_stored_chunks": r"Total Stored Chunks:\s*(\d+)",
-        "total_unique_stored_papers": r"Total Unique Stored Papers:\s*(\d+)",
-        "average_collection_openalex_score": (
-            r"Average OpenAlex Relevance Score:\s*([\d.]+)"
-        ),
-    }
-    for key, pattern in patterns.items():
-        match = re.search(pattern, report)
-        if match:
-            value = match.group(1)
-            if key == "average_collection_openalex_score":
-                result[key] = float(value) # type: ignore
-            else:
-                result[key] = int(value) # type: ignore
-    return result
-
-
-def expand_query_for_retrieval(query_expansion, original_query, previous_queries):
-    # Use an expanded query when available; otherwise keep the user's query.
-    try:
-        reset_query_expansion_count()
-    except Exception:
-        pass
-    previous = list(previous_queries or [])
-    if original_query and original_query not in previous:
-        previous.append(original_query)
-    try:
-        response = query_expansion.invoke({
-            "original_topic": original_query,
-            "previous_queries": previous,
-        })
-    except Exception as exc:
-        print(f"[QUERY EXPANSION] invoke failed: {exc}")
-        return original_query, False
-    content = getattr(response, "content", response)
-    if isinstance(content, str):
-        text = content.strip()
-    elif isinstance(content, list):
-        parts = []
-        for item in content:
-            if isinstance(item, dict) and item.get("text"):
-                parts.append(str(item["text"]))
-        text = "\n".join(parts).strip()
-    else:
-        text = str(content).strip()
-    text = text.strip().strip('"').strip("'")
-    bad = ("maximum of 3 query expansions", "unable to generate an improved query")
-    lower = text.lower()
-    if not text or any(m in lower for m in bad):
-        return original_query, False
-    return text, True
-
-
 class RetrieverAgent(AgentNode):
     def __init__(self, llm, query_expansion):
         super().__init__(
             "retriever", llm=llm, query_expansion=query_expansion
         )
+
+    def get_paper_identity(self, paper):
+        """Return a stable OpenAlex, DOI, paper-ID, or title key."""
+        metadata = paper.get("metadata") or paper
+        openalex_id = metadata.get("openalex_id")
+        if openalex_id:
+            return f"openalex:{str(openalex_id).strip().lower()}"
+        doi = metadata.get("doi")
+        if doi:
+            doi = str(doi).strip().lower()
+            for prefix in (
+                "https://doi.org/", "http://doi.org/",
+                "https://dx.doi.org/", "http://dx.doi.org/", "doi:",
+            ):
+                if doi.startswith(prefix):
+                    doi = doi[len(prefix):]
+                    break
+            doi = doi.rstrip("/")
+            if doi:
+                return f"doi:{doi}"
+        paper_id = metadata.get("paper_id")
+        if paper_id:
+            return str(paper_id)
+        return str(metadata.get("title") or "").strip().lower()
+
+
+    def prepare_requested_papers(self, state):
+        requested_numbers = state.get("requested_paper_numbers") or []
+        if not requested_numbers:
+            return {}, ""
+
+        candidates = state.get("research_papers") or []
+        requested_papers = []
+        for value in requested_numbers:
+            if isinstance(value, bool):
+                continue
+            try:
+                number = int(value)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= number <= len(candidates):
+                paper = candidates[number - 1]
+                if isinstance(paper, dict):
+                    requested_papers.append(paper)
+
+        unique_requested = []
+        requested_ids = set()
+        for paper in requested_papers:
+            identity = self.get_paper_identity(paper)
+            if identity and identity not in requested_ids:
+                requested_ids.add(identity)
+                unique_requested.append(paper)
+        requested_papers = unique_requested
+        if not requested_papers:
+            return {}, (
+                "I couldn't identify that paper in this conversation's earlier "
+                "candidate list. Please provide its title or DOI."
+            )
+
+        processed_papers = state.get("processed_papers") or []
+        processed_ids = {
+            self.get_paper_identity(paper)
+            for paper in processed_papers
+            if isinstance(paper, dict)
+        }
+        to_scrape = [
+            paper for paper in requested_papers
+            if self.get_paper_identity(paper) not in processed_ids
+        ]
+
+        scraped_papers = []
+        ingestion_result = {}
+        if to_scrape:
+            try:
+                scrape_result = PauseController.invoke_tool_with_pause(scrape_selected_papers,
+                    {"papers": to_scrape}
+                )
+            except Exception as error:
+                return {}, (
+                    "I couldn't retrieve the requested paper's full text, so I "
+                    f"can't make a source-grounded comparison: {error}"
+                )
+            if not isinstance(scrape_result, dict):
+                return {}, "Paper scraping returned an invalid result."
+
+            scraped_papers = scrape_result.get("scraped_papers") or []
+            failed_papers = scrape_result.get("failed_papers") or []
+            if not isinstance(scraped_papers, list) or not isinstance(failed_papers, list):
+                return {}, "Paper scraping returned an invalid result."
+
+            if failed_papers or len(scraped_papers) != len(to_scrape):
+                failed_titles = [
+                    str(failure.get("title") or "Unknown paper")
+                    for failure in failed_papers
+                    if isinstance(failure, dict)
+                ]
+                if not failed_titles:
+                    scraped_ids = {
+                        self.get_paper_identity(paper)
+                        for paper in scraped_papers
+                        if isinstance(paper, dict)
+                    }
+                    failed_titles = [
+                        str((paper.get("metadata") or paper).get("title") or "Unknown paper")
+                        for paper in to_scrape
+                        if self.get_paper_identity(paper) not in scraped_ids
+                    ]
+                titles = ", ".join(failed_titles) or "the requested paper"
+                return {}, (
+                    f"I couldn't extract full text for {titles}, so I can't "
+                    "make a reliable comparison. Please choose another listed "
+                    "paper or provide a readable PDF."
+                )
+
+            try:
+                ingestion_result = PauseController.invoke_tool_with_pause(ingest_academic_papers,
+                    {"scraped_papers": scraped_papers}
+                )
+            except Exception as error:
+                return {}, (
+                    "The requested paper was scraped but couldn't be added to "
+                    f"retrieval, so I can't compare its evidence: {error}"
+                )
+            if not isinstance(ingestion_result, dict):
+                return {}, "Paper ingestion returned an invalid result."
+
+            try:
+                failed_count = int(ingestion_result.get("failed", 0))
+                skipped_count = int(ingestion_result.get("skipped", 0))
+                processed_count = int(ingestion_result.get("processed", 0))
+            except (TypeError, ValueError):
+                return {}, "Paper ingestion returned invalid counts."
+            if failed_count or not (processed_count or skipped_count):
+                return {}, (
+                    "The requested paper was scraped but its text could not be "
+                    "indexed for comparison."
+                )
+
+        updated_selected = []
+        selected_ids = set()
+        for paper in (state.get("selected_papers") or []) + requested_papers:
+            if not isinstance(paper, dict):
+                continue
+            identity = self.get_paper_identity(paper)
+            if identity and identity not in selected_ids:
+                selected_ids.add(identity)
+                updated_selected.append(paper)
+
+        updated_processed = []
+        processed_seen = set()
+        for paper in processed_papers + scraped_papers:
+            if not isinstance(paper, dict):
+                continue
+            identity = self.get_paper_identity(paper)
+            if identity and identity not in processed_seen:
+                processed_seen.add(identity)
+                updated_processed.append(paper)
+        updated_ingested = dict(state.get("ingested_paper_chunks") or {})
+        updated_ingested.update(
+            ingestion_result.get("paper_chunk_counts") or {}
+        )
+        return {
+            "selected_papers": updated_selected,
+            "processed_papers": updated_processed,
+            "ingested_paper_chunks": updated_ingested,
+        }, ""
+
+
+    def build_retrieval_result(
+        self, state, retrieval_statistics, paper_statistics, chunk_statistics,
+        thread_id, retrieval_query, original_query, retrieval_mode,
+        selected_urls, statistics_report,
+    ):
+        """Build all paper/chunk metadata and retrieval statistics together."""
+        metadata_map = {}
+        for paper in (
+            (state.get("selected_papers") or [])
+            + (state.get("processed_papers") or [])
+        ):
+            if not isinstance(paper, dict):
+                continue
+            metadata = paper.get("metadata") or paper
+            paper_id = self.get_paper_identity(metadata)
+            if paper_id:
+                metadata_map[paper_id] = dict(metadata)
+            openalex_id = metadata.get("openalex_id")
+            if openalex_id:
+                metadata_map[
+                    f"openalex:{str(openalex_id).strip().lower()}"
+                ] = dict(metadata)
+
+        retrieved_papers = []
+        for paper in paper_statistics:
+            paper_id = str(paper.get("paper_id") or "")
+            original = dict(metadata_map.get(paper_id) or {})
+            doi_identity = self.get_paper_identity({"doi": paper.get("doi")})
+            if not original and doi_identity.startswith("doi:"):
+                original = dict(metadata_map.get(doi_identity) or {})
+            openalex_id = paper.get("openalex_id")
+            if not original and openalex_id:
+                key = f"openalex:{str(openalex_id).strip().lower()}"
+                original = dict(metadata_map.get(key) or {})
+            combined = dict(original)
+            combined.update({
+                "paper_id": paper.get("paper_id"),
+                "average_relevance_score": paper.get(
+                    "average_relevance_score", paper.get("average_score", 0.0)
+                ),
+                "total_retrieved_chunks": paper.get("total_retrieved_chunks", 0),
+                "openalex_relevance_score": paper.get(
+                    "openalex_relevance_score",
+                    original.get("relevance_score", 0.0),
+                ),
+            })
+            for key in (
+                "title", "authors", "year", "journal", "volume", "doi",
+                "source_url",
+            ):
+                if not combined.get(key):
+                    combined[key] = paper.get(key)
+            retrieved_papers.append(combined)
+
+        papers_by_id = {
+            str(paper.get("paper_id")): paper
+            for paper in retrieved_papers if paper.get("paper_id")
+        }
+        retrieved_chunks = []
+        for chunk in chunk_statistics:
+            paper_id = str(chunk.get("paper_id") or "")
+            retrieved_chunks.append({
+                "content": chunk.get("chunk_text", ""),
+                "metadata": {
+                    "chunk_id": chunk.get("chunk_id"),
+                    "source": chunk.get("source_url"),
+                    "thread_id": thread_id,
+                    "paper_metadata": dict(papers_by_id.get(paper_id, {})),
+                    "raw_cross_encoder_score": chunk.get("raw_cross_encoder_score"),
+                    "normalized_score": chunk.get("normalized_score"),
+                },
+                "relevance_score": float(chunk.get("normalized_score") or 0.0),
+            })
+
+        chunk_scores = []
+        for chunk in chunk_statistics:
+            try:
+                chunk_scores.append(float(chunk.get("normalized_score") or 0.0))
+            except (TypeError, ValueError):
+                continue
+        chunks_avg = sum(chunk_scores) / len(chunk_scores) if chunk_scores else 0.0
+        try:
+            expected_count = int(len(selected_urls) or 0)
+        except (TypeError, ValueError):
+            expected_count = 0
+        paper_coverage = (
+            min(len(retrieved_papers) / expected_count, 1.0)
+            if expected_count > 0 else 0.0
+        )
+        years = []
+        for paper in retrieved_papers:
+            try:
+                year = int(paper.get("year") or 0)
+                if year > 0:
+                    years.append(year)
+            except (TypeError, ValueError):
+                continue
+        research_metrics = {
+            "total_papers": len(retrieved_papers),
+            "total_chunks": len(chunk_statistics),
+            "chunks_avg": chunks_avg,
+            "paper_coverage": paper_coverage,
+            "quality_score": 10 * ((2 / 3) * chunks_avg + (1 / 3) * paper_coverage),
+            "year_range": (
+                f"{min(years)}-{max(years)}" if years else "Not available"
+            ),
+            "earliest_year": min(years) if years else None,
+            "latest_year": max(years) if years else None,
+        }
+
+        collection_statistics = {
+            "total_stored_chunks": None,
+            "total_unique_stored_papers": None,
+            "average_collection_openalex_score": None,
+        }
+        if isinstance(statistics_report, str):
+            for key, pattern in {
+                "total_stored_chunks": r"Total Stored Chunks:\s*(\d+)",
+                "total_unique_stored_papers": r"Total Unique Stored Papers:\s*(\d+)",
+                "average_collection_openalex_score": (
+                    r"Average OpenAlex Relevance Score:\s*([\d.]+)"
+                ),
+            }.items():
+                match = re.search(pattern, statistics_report)
+                if match:
+                    value = match.group(1)
+                    collection_statistics[key] = ( # type: ignore
+                        float(value)
+                        if key == "average_collection_openalex_score"
+                        else int(value)
+                    )
+
+        academic_statistics = {
+            "query": retrieval_query,
+            "original_query": original_query,
+            "thread_id": thread_id,
+            "retrieval_mode": retrieval_mode,
+            "ann_count": retrieval_statistics.get("ann_count", 0),
+            "bm25_count": retrieval_statistics.get("bm25_count", 0),
+            "rrf_count": retrieval_statistics.get("rrf_count", 0),
+            "final_count": retrieval_statistics.get("final_count", 0),
+            **research_metrics,
+            **collection_statistics,
+            "papers": retrieved_papers,
+            "chunks": retrieved_chunks,
+            "statistics_report": statistics_report,
+        }
+        return retrieved_papers, retrieved_chunks, research_metrics, academic_statistics
+
     # Return status for the graph to choose the next step.
     def __call__(self, state):
         query_expansion = self._dependencies["query_expansion"]
@@ -447,7 +363,7 @@ class RetrieverAgent(AgentNode):
                 ))],
             }
 
-        paper_state_updates, requested_paper_error = prepare_requested_papers(
+        paper_state_updates, requested_paper_error = self.prepare_requested_papers(
             state
         )
         if requested_paper_error:
@@ -466,6 +382,27 @@ class RetrieverAgent(AgentNode):
             or state.get("selected_papers", [])
             or []
         )
+        requested_paper_ids = set()
+        if (
+            state.get("report_paper_scope") == "requested_only"
+            and state.get("requested_paper_numbers")
+        ):
+            candidates = state.get("research_papers") or []
+            for value in state.get("requested_paper_numbers") or []:
+                try:
+                    number = int(value)
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= number <= len(candidates):
+                    identity = self.get_paper_identity(candidates[number - 1])
+                    if identity:
+                        requested_paper_ids.add(identity)
+            if requested_paper_ids:
+                selected_papers = [
+                    paper for paper in selected_papers
+                    if isinstance(paper, dict)
+                    and self.get_paper_identity(paper) in requested_paper_ids
+                ]
         retrieval_state = {**state, **paper_state_updates}
 
         # Reports need selected sources; short answers can use general knowledge.
@@ -494,8 +431,20 @@ class RetrieverAgent(AgentNode):
         # Search only selected papers so citations match the user's choice.
         # Identify extraction links that belong to the selected papers.
         retrieval_mode = "selected_papers_only"
-        # Get selected_urls from get_selected_extraction_urls().
-        selected_urls = get_selected_extraction_urls(retrieval_state)
+        # Collect unique extraction URLs from the selected papers.
+        scoped_processed_papers = retrieval_state.get("processed_papers", []) or []
+        if requested_paper_ids:
+            scoped_processed_papers = [
+                paper for paper in scoped_processed_papers
+                if isinstance(paper, dict)
+                and self.get_paper_identity(paper) in requested_paper_ids
+            ]
+        selected_urls = []
+        for paper in scoped_processed_papers:
+            metadata = paper.get("metadata") or paper
+            url = metadata.get("extraction_pdf_url")
+            if isinstance(url, str) and url.strip() and url.strip() not in selected_urls:
+                selected_urls.append(url.strip())
         # Ask for more usable paper links if the selected set cannot be searched.
         if not selected_urls:
             # Ask for more selected papers when a report has no source list.
@@ -515,11 +464,60 @@ class RetrieverAgent(AgentNode):
         # Load previous query variants to avoid redundant expansion.
         previous_queries = list(state.get("search_queries") or [])
         # Expand the question before searching when a useful variant is available.
-        retrieval_query, expansion_ok = expand_query_for_retrieval(
-            query_expansion=query_expansion,
-            original_query=original_query,
-            previous_queries=previous_queries,
-        )
+        selected_paper_titles = []
+        for paper in selected_papers:
+            if not isinstance(paper, dict):
+                continue
+            metadata = paper.get("metadata") or paper
+            title = metadata.get("title") if isinstance(metadata, dict) else None
+            if (
+                isinstance(title, str)
+                and title.strip()
+                and title.strip() not in selected_paper_titles
+            ):
+                selected_paper_titles.append(title.strip())
+
+        expansion_thread_id = str(thread_id or "default")
+        reset_query_expansion_count(expansion_thread_id)
+        previous_queries = list(previous_queries or [])
+        if original_query and original_query not in previous_queries:
+            previous_queries.append(original_query)
+        retrieval_query = original_query
+        expansion_ok = False
+        try:
+            response = PauseController.invoke_tool_with_pause(
+                query_expansion,
+                {
+                    "original_topic": original_query,
+                    "previous_queries": previous_queries,
+                    "selected_paper_titles": selected_paper_titles,
+                },
+                config={"configurable": {"thread_id": expansion_thread_id}},
+            )
+            content = getattr(response, "content", response)
+            if isinstance(content, str):
+                expanded_text = content.strip()
+            elif isinstance(content, list):
+                expanded_text = "\n".join(
+                    str(item["text"])
+                    for item in content
+                    if isinstance(item, dict) and item.get("text")
+                ).strip()
+            else:
+                expanded_text = str(content).strip()
+            expanded_text = expanded_text.strip().strip('"').strip("'")
+            invalid_expansions = (
+                "maximum of 3 query expansions",
+                "unable to generate an improved query",
+            )
+            if expanded_text and not any(
+                marker in expanded_text.lower()
+                for marker in invalid_expansions
+            ):
+                retrieval_query = expanded_text
+                expansion_ok = True
+        except Exception as exc:
+            print(f"[QUERY EXPANSION] invoke failed: {exc}")
 
         # Log the query that will be sent to retrieval.
         if expansion_ok and retrieval_query.strip() != original_query.strip():
@@ -543,7 +541,9 @@ class RetrieverAgent(AgentNode):
         # Preserve failures so the user can choose other papers.
         try:
             # Search the selected papers for relevant chunks.
-            retrieval_result = retrieval_tool.invoke(retrieval_args)
+            retrieval_result = PauseController.invoke_tool_with_pause(
+                retrieval_tool, retrieval_args
+            )
             # Normalize unusual tool output before storing it as context.
             if not isinstance(retrieval_result, str):
                 # Convert non-text tool output before storing the context.
@@ -563,7 +563,7 @@ class RetrieverAgent(AgentNode):
         # Fetch collection statistics for reporting and evaluation.
         try:
             # Fetch collection statistics for the retrieval summary.
-            statistics_report = academic_rag_statistics.invoke(
+            statistics_report = PauseController.invoke_tool_with_pause(academic_rag_statistics,
                 {"thread_id": thread_id}
             )
             # Convert statistics output to text for later parsing.
@@ -573,9 +573,15 @@ class RetrieverAgent(AgentNode):
             statistics_report = f"Statistics failed: {exc}"
 
         # Load per-thread retrieval details only when they match this query.
-        retrieval_statistics = get_current_retrieval_data(
-            query=retrieval_query, thread_id=thread_id
+        retrieval_statistics = academic_rag.academic_rag_service.get_retrieval_statistics(
+            thread_id
         )
+        if (
+            not isinstance(retrieval_statistics, dict)
+            or str(retrieval_statistics.get("query", "")).strip()
+            != retrieval_query.strip()
+        ):
+            retrieval_statistics = {}
 
         # Log search parameters and the number of returned chunks.
         print("\n========== ACADEMIC RETRIEVAL DEBUG ==========")
@@ -646,41 +652,23 @@ class RetrieverAgent(AgentNode):
             }
 
         # Restore full paper metadata for sources present in retrieval statistics.
-        metadata_map = build_original_metadata_map(retrieval_state)
-        # Combine paper scores with their original search metadata.
-        retrieved_papers = build_retrieved_papers(
-            paper_statistics=paper_statistics, metadata_map=metadata_map,
+        (
+            retrieved_papers,
+            retrieved_chunks,
+            research_metrics,
+            academic_statistics,
+        ) = self.build_retrieval_result(
+            retrieval_state,
+            retrieval_statistics,
+            paper_statistics,
+            chunk_statistics,
+            thread_id,
+            retrieval_query,
+            original_query,
+            retrieval_mode,
+            selected_urls,
+            statistics_report,
         )
-        # Attach paper details to each retrieved chunk for citations and traceability.
-        retrieved_chunks = build_retrieved_chunks(
-            chunk_statistics=chunk_statistics,
-            retrieved_papers=retrieved_papers,
-            thread_id=thread_id,
-        )
-        # Calculate retrieval quality values used by the report critic.
-        research_metrics = calculate_research_metrics(
-            papers=retrieved_papers, chunks=chunk_statistics,
-        )
-        # Read any saved collection totals for the final statistics.
-        collection_statistics = parse_collection_statistics(statistics_report)
-
-        # Combine query details, source records, and quality metrics in workflow state.
-        academic_statistics = {
-            "query": retrieval_query,
-            "original_query": original_query,
-            "thread_id": thread_id,
-            "retrieval_mode": retrieval_mode,
-            "ann_count": retrieval_statistics.get("ann_count", 0),
-            "bm25_count": retrieval_statistics.get("bm25_count", 0),
-            "rrf_count": retrieval_statistics.get("rrf_count", 0),
-            "final_count": retrieval_statistics.get("final_count", 0),
-            **research_metrics,
-            **collection_statistics,
-            "papers": retrieved_papers,
-            "chunks": retrieved_chunks,
-            "statistics_report": statistics_report,
-        }
-
         # Prepare a short status message for the user.
         summary = (
             "### Academic Retrieval Completed\n\n"
@@ -707,8 +695,8 @@ class RetrieverAgent(AgentNode):
             "retrieval_query": retrieval_query,
             "retrieved_context": retrieval_result,
             "retrieved_chunks": retrieved_chunks,
+            "report_selected_papers": selected_papers,
             "academic_rag_statistics": academic_statistics,
-            "papers_avg": research_metrics["papers_avg"],
             "chunks_avg": research_metrics["chunks_avg"],
             "paper_coverage": research_metrics["paper_coverage"],
             "quality_score": research_metrics["quality_score"],
@@ -716,6 +704,5 @@ class RetrieverAgent(AgentNode):
             "next_agent": "combined_answer",
             "messages": [AIMessage(content=summary)],
         }
-
 def create_retriever_node(llm, query_expansion):
     return RetrieverAgent(llm, query_expansion)

@@ -1,5 +1,9 @@
+from contextvars import ContextVar
+from Agent.node import PauseController
+
 from langchain_core.tools import tool
 from langchain_core.messages import SystemMessage, HumanMessage
+from langchain_core.runnables import RunnableConfig
 
 
 class QueryExpansionService:
@@ -7,37 +11,46 @@ class QueryExpansionService:
 
     def __init__(self):
         self._query_expansion_counts = {}
-        self._current_thread_id = "default"
+        self._current_thread_id = ContextVar(
+            f"query_expansion_thread_id_{id(self)}",
+            default="default",
+        )
 
     def set_current_thread_id(self, thread_id: str):
-        self._current_thread_id = thread_id
+        self._current_thread_id.set(str(thread_id or "default"))
 
     def get_current_thread_id(self):
-        return self._current_thread_id
+        return self._current_thread_id.get()
 
-    def reset_query_expansion_count(self):
-        self._query_expansion_counts[self._current_thread_id] = 0
+    def reset_query_expansion_count(self, thread_id: str | None = None):
+        thread_id = str(thread_id or self.get_current_thread_id())
+        self._query_expansion_counts[thread_id] = 0
 
     def create_tool(self, llm):
 
         @tool
         def query_expansion(
             original_topic: str,
-            previous_queries: list[str]
+            previous_queries: list[str],
+            config: RunnableConfig,
+            selected_paper_titles: list[str] | None = None,
         ) -> str:
             """
             Generate one improved academic search query.
             Maximum three expansions per research request.
             """
 
-            expansion_count = self._query_expansion_counts.get(
-                self.get_current_thread_id(), 0
+            configurable = config.get("configurable", {})
+            thread_id = str(
+                configurable.get("thread_id")
+                or self.get_current_thread_id()
             )
+            expansion_count = self._query_expansion_counts.get(thread_id, 0)
 
             if expansion_count >= 3:
                 return "Maximum of 3 query expansions reached."
 
-            response = llm.invoke([
+            response = PauseController.invoke_llm_with_pause(llm, [
                 SystemMessage(content="""
                     You are an academic search query expansion assistant.
 
@@ -57,10 +70,11 @@ class QueryExpansionService:
                        to a specific algorithm, application, or subtopic.
                        Do NOT broaden to a different domain.
 
-                    2. DO NOT ADD NEW CONCEPTS.
-                       Do not introduce any algorithm, method, subtopic,
-                       application domain, or technical term that is not
-                       already implied by the original query.
+                    2. USE SELECTED PAPER TITLES AS CONTEXT.
+                       The titles identify the papers available for
+                       retrieval. Use title terminology only when it is
+                       relevant to the original query. Do not shift the
+                       user's topic to match an unrelated title.
 
                     3. LENGTH: 10 to 30 words total.
                        If the original is already 20+ words, add almost
@@ -70,6 +84,7 @@ class QueryExpansionService:
                     4. ONLY THESE TRANSFORMATIONS ARE ALLOWED:
                        - Expand acronyms into their full form
                        - Add standard synonyms of the original terms
+                       - Use relevant terms from selected paper titles
                        - Add a single domain qualifier if it clarifies
                        - Reorder for clarity
                        Nothing else.
@@ -137,17 +152,21 @@ class QueryExpansionService:
                 HumanMessage(content=f"""
                     Original research topic: {original_topic}
 
+                    Selected paper titles: {selected_paper_titles or []}
+
                     Previously used queries: {previous_queries}
 
-                    Generate ONE clarified, slightly enriched academic
-                    search query.
+                    Generate ONE academic search query that preserves the
+                    original research topic and uses relevant terminology
+                    from the selected paper titles to target the available
+                    papers.
 
                     - Preserve the original scope exactly.
-                    - Only add acronym expansions, synonyms, or a single
-                      domain qualifier.
+                    - Use title terms only when they clarify the original
+                      topic; do not include unrelated title concepts.
+                    - Do not simply concatenate all paper titles.
                     - Maximum 30 words.
                     - Do NOT narrow to subtopics.
-                    - Do NOT add new concepts.
                     - Do NOT change the topic.
                 """)
             ])
@@ -171,23 +190,16 @@ class QueryExpansionService:
                 )
                 return "Unable to generate an improved query."
 
-            self._query_expansion_counts[self.get_current_thread_id()] = (
-                expansion_count + 1
-            )
+            self._query_expansion_counts[thread_id] = expansion_count + 1
 
             return improved_query
 
         return query_expansion
 
 _QUERY_EXPANSION_SERVICE = QueryExpansionService()
-# Compatibility aliases for existing imports that inspect these module values.
-QUERY_EXPANSION_COUNTS = _QUERY_EXPANSION_SERVICE._query_expansion_counts
-CURRENT_THREAD_ID = "default"
 
 
 def set_current_thread_id(thread_id: str):
-    global CURRENT_THREAD_ID
-    CURRENT_THREAD_ID = thread_id
     _QUERY_EXPANSION_SERVICE.set_current_thread_id(thread_id)
 
 
@@ -195,8 +207,8 @@ def get_current_thread_id():
     return _QUERY_EXPANSION_SERVICE.get_current_thread_id()
 
 
-def reset_query_expansion_count():
-    return _QUERY_EXPANSION_SERVICE.reset_query_expansion_count()
+def reset_query_expansion_count(thread_id: str | None = None):
+    return _QUERY_EXPANSION_SERVICE.reset_query_expansion_count(thread_id)
 
 
 def create_query_expansion_tool(llm):

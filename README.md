@@ -24,6 +24,13 @@ pip install chromadb==1.5.9
      pip install uvicorn==0.48.0
      pip install fastapi==0.136.3
 
+## Run the Streamlit frontend
+
+From the repository root, start the app with:
+
+```powershell
+python -m streamlit run Frontend\streamlit_app.py
+```
 
 ## Object-oriented structure
 

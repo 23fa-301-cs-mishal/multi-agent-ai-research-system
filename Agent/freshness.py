@@ -1,5 +1,7 @@
 
-from Agent.node import AgentNode
+from Agent.node import (
+    AgentNode, PauseController,
+)
 import json
 import re
 from typing import Any
@@ -14,268 +16,6 @@ from Tools.agent_tools import (
 )
 
 
-def get_metadata(paper):
-    # Handle both wrapped and flat metadata.
-    return paper.get("metadata", paper)
-
-
-def get_authors_text(authors):
-    # Format author lists for search results.
-    if isinstance(authors, list):
-        return ", ".join(str(a) for a in authors)
-    return str(authors or "N/A")
-
-
-def normalize_pdf_urls(value):
-    # Convert one or more PDF links to a list for scraping.
-    if isinstance(value, str):
-        return [value] if value else []
-    if isinstance(value, list):
-        return [str(url) for url in value if url]
-    return []
-
-
-def get_paper_identity(paper):
-    # Use stable IDs to avoid duplicate papers.
-    metadata = get_metadata(paper)
-    openalex_id = metadata.get("openalex_id")
-    if openalex_id:
-        return f"openalex:{str(openalex_id).strip().lower()}"
-    doi = metadata.get("doi")
-    if doi:
-        doi = str(doi).strip().lower()
-        doi = doi.replace("https://doi.org/", "").replace("http://doi.org/", "")
-        return f"doi:{doi}"
-    pdf_url = metadata.get("pdf_url")
-    if pdf_url:
-        return f"pdf:{str(pdf_url).strip().lower()}"
-    return ""
-
-
-def merge_unique_papers(existing_papers, new_papers):
-    # Keep earlier results without adding duplicates.
-    merged = []
-    seen = set()
-    for paper in (existing_papers or []) + (new_papers or []):
-        if not isinstance(paper, dict):
-            continue
-        identity = get_paper_identity(paper)
-        if identity:
-            if identity in seen:
-                continue
-            seen.add(identity)
-        merged.append(paper)
-    return merged
-
-
-def format_papers_for_user(papers, requested_count=None):
-    # Show paper details so users can choose what to read.
-    if not papers:
-        return "No suitable research papers were found."
-    output = [f"I found **{len(papers)} unique research paper(s)**."]
-    if requested_count is not None:
-        if len(papers) < requested_count:
-            output.append(
-                f"I could not find all {requested_count} requested papers. "
-                f"I found {len(papers)} suitable unique papers."
-            )
-        else:
-            output.append(
-                f"Your requested count of {requested_count} papers has been reached."
-            )
-    output.append("Please tell me which papers you want to use.")
-
-    for index, paper in enumerate(papers, start=1):
-        metadata = get_metadata(paper)
-        title = metadata.get("title", "Unknown title")
-        authors = get_authors_text(metadata.get("authors"))
-        fields = [
-            ("Authors", authors),
-            ("Year", metadata.get("year")),
-            ("Journal", metadata.get("journal")),
-            ("DOI", metadata.get("doi")),
-            ("Relevance score", metadata.get("relevance_score")),
-        ]
-        output.append(f"\n---\n### {index}. {title}")
-        for label, value in fields:
-            output.append(
-                f"- **{label}:** {value if value is not None and value != '' else 'N/A'}"
-            )
-        pdf_url = metadata.get("pdf_url")
-        if pdf_url:
-            output.append(f"- **PDF:** [View PDF]({pdf_url})")
-
-    output.append(
-        "\n---\n**How to select papers:**\n"
-        "- First and third\n"
-        "- Paper number 2\n"
-        "- All papers\n"
-        "- All except paper 3\n"
-        "- Search for more papers\n"
-        "- Or just ask a question about the current topic"
-    )
-    return "\n".join(output)
-
-
-def get_selection_context(papers):
-    # Match model selection numbers to the displayed list.
-    return [
-        {"number": i, "metadata": get_metadata(p)}
-        for i, p in enumerate(papers, start=1)
-    ]
-
-
-def extract_llm_text(response):
-    # Handle different response formats before parsing.
-    content = getattr(response, "content", response)
-    if isinstance(content, str):
-        return content.strip()
-    if isinstance(content, list):
-        parts = []
-        for item in content:
-            if isinstance(item, dict) and item.get("text"):
-                parts.append(str(item["text"]))
-        return "\n".join(parts).strip()
-    return str(content).strip()
-
-
-def parse_json_response(response):
-    # Extract JSON decisions even when the response includes code fences.
-    text = extract_llm_text(response)
-    text = re.sub(r"^```(?:json)?\s*", "", text.strip(), flags=re.IGNORECASE)
-    text = re.sub(r"\s*```$", "", text.strip())
-    try:
-        result = json.loads(text)
-        if isinstance(result, dict):
-            return result
-    except json.JSONDecodeError:
-        pass
-    match = re.search(r"\{.*\}", text, re.DOTALL)
-    if match:
-        try:
-            result = json.loads(match.group())
-            if isinstance(result, dict):
-                return result
-        except json.JSONDecodeError:
-            pass
-    return {}
-
-
-def normalize_selection_decision(decision, paper_count):
-    # Check actions and paper numbers before processing selections.
-    if not isinstance(decision, dict):
-        return {
-            "action": "clarify",
-            "selected_numbers": [],
-            "message": "Please clarify which papers you want to use.",
-        }
-
-    action = str(decision.get("action", "")).strip().lower()
-
-    def _validate(raw_numbers):
-        if isinstance(raw_numbers, str):
-            raw_numbers = re.findall(r"\d+", raw_numbers)
-        elif isinstance(raw_numbers, (int, float)):
-            raw_numbers = [raw_numbers]
-        normalized = []
-        if isinstance(raw_numbers, list):
-            for item in raw_numbers:
-                if isinstance(item, dict):
-                    item = (
-                        item.get("number") or item.get("paper_number")
-                        or item.get("index")
-                    )
-                if item is None:
-                    continue
-                try:
-                    number = int(item)
-                except (ValueError, TypeError):
-                    continue
-                if 1 <= number <= paper_count and number not in normalized:
-                    normalized.append(number)
-        return normalized
-
-    if action in {
-        "answer_question", "question", "ask_question",
-        "related_question", "follow_up", "ask",
-    }:
-        referred = decision.get(
-            "selected_numbers",
-            decision.get(
-                "paper_numbers",
-                decision.get("selected_indices", decision.get("selected_papers", [])),
-            ),
-        )
-        return {
-            "action": "answer_question",
-            "selected_numbers": _validate(referred),
-            "message": str(decision.get("message", "Let me look that up.")),
-        }
-
-    if action in {
-        "new_query", "new_topic", "change_topic",
-        "different_topic", "different_question", "switch_topic",
-    }:
-        return {
-            "action": "new_query",
-            "selected_numbers": [],
-            "message": str(decision.get("message", "")),
-        }
-
-    if action in {"select_papers", "selection", "selected", "choose"}:
-        action = "select"
-    if action in {"more", "search", "find_more", "search_for_more"}:
-        action = "search_more"
-
-    if action == "search_more":
-        return {
-            "action": "search_more",
-            "selected_numbers": [],
-            "message": str(decision.get("message", "I will search for more papers.")),
-        }
-
-    selected_numbers = decision.get(
-        "selected_numbers",
-        decision.get(
-            "paper_numbers",
-            decision.get("selected_indices", decision.get("selected_papers", [])),
-        ),
-    )
-    selected_numbers = _validate(selected_numbers)
-
-    if selected_numbers and action not in {"clarify", "search_more"}:
-        action = "select"
-
-    if action == "select" and selected_numbers:
-        return {
-            "action": "select",
-            "selected_numbers": selected_numbers,
-            "message": str(decision.get("message", "Selected papers identified.")),
-        }
-
-    return {
-        "action": "clarify",
-        "selected_numbers": [],
-        "message": str(decision.get(
-            "message",
-            "I couldn't identify your intended papers. Please clarify.",
-        )),
-    }
-
-
-def search_openalex(topic, limit):
-    # Reject unexpected search results instead of silently using them.
-    if limit <= 0:
-        return []
-    print(f"[OPENALEX] searching topic={topic!r} limit={limit}")
-    result = openALex_search.invoke({"topic": topic, "limit": limit})
-    if not isinstance(result, list):
-        raise TypeError("openALex_search did not return a list of papers.")
-    papers = [paper for paper in result if isinstance(paper, dict)]
-    print(f"[OPENALEX] got {len(papers)} raw paper(s) for {topic!r}")
-    return papers
-
-
 class FreshnessAgent(AgentNode):
     """Share query-expansion dependency handling for freshness workflow steps."""
 
@@ -286,10 +26,126 @@ class FreshnessAgent(AgentNode):
         super().__init__(name, **dependencies)
 
 
+
+
+    def get_metadata(self, paper):
+        # Handle both wrapped and flat metadata.
+        return paper.get("metadata", paper)
+
+    def get_paper_identity(self, paper):
+        # Use stable IDs to avoid duplicate papers.
+        metadata = self.get_metadata(paper)
+        openalex_id = metadata.get("openalex_id")
+        if openalex_id:
+            return f"openalex:{str(openalex_id).strip().lower()}"
+        doi = metadata.get("doi")
+        if doi:
+            doi = str(doi).strip().lower()
+            doi = doi.replace("https://doi.org/", "").replace("http://doi.org/", "")
+            return f"doi:{doi}"
+        pdf_url = metadata.get("pdf_url")
+        if pdf_url:
+            return f"pdf:{str(pdf_url).strip().lower()}"
+        return ""
+
+    def merge_unique_papers(self, existing_papers, new_papers):
+        # Keep earlier results without adding duplicates.
+        merged = []
+        seen = set()
+        for paper in (existing_papers or []) + (new_papers or []):
+            if not isinstance(paper, dict):
+                continue
+            identity = self.get_paper_identity(paper)
+            if identity:
+                if identity in seen:
+                    continue
+                seen.add(identity)
+            merged.append(paper)
+        return merged
+
+    def extract_llm_text(self, response):
+        # Handle different response formats before parsing.
+        content = getattr(response, "content", response)
+        if isinstance(content, str):
+            return content.strip()
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, dict) and item.get("text"):
+                    parts.append(str(item["text"]))
+            return "\n".join(parts).strip()
+        return str(content).strip()
 class FreshnessSearchAgent(FreshnessAgent):
     def __init__(self, query_expansion):
         super().__init__("freshness_search", query_expansion)
 
+
+
+    def get_authors_text(self, authors):
+        # Format author lists for search results.
+        if isinstance(authors, list):
+            return ", ".join(str(a) for a in authors)
+        return str(authors or "N/A")
+
+    def format_papers_for_user(self, papers, requested_count=None):
+        # Show paper details so users can choose what to read.
+        if not papers:
+            return "No suitable research papers were found."
+        output = [f"I found **{len(papers)} unique research paper(s)**."]
+        if requested_count is not None:
+            if len(papers) < requested_count:
+                output.append(
+                    f"I could not find all {requested_count} requested papers. "
+                    f"I found {len(papers)} suitable unique papers."
+                )
+            else:
+                output.append(
+                    f"Your requested count of {requested_count} papers has been reached."
+                )
+        output.append("Please tell me which papers you want to use.")
+
+        for index, paper in enumerate(papers, start=1):
+            metadata = self.get_metadata(paper)
+            title = metadata.get("title", "Unknown title")
+            authors = self.get_authors_text(metadata.get("authors"))
+            fields = [
+                ("Authors", authors),
+                ("Year", metadata.get("year")),
+                ("Journal", metadata.get("journal")),
+                ("DOI", metadata.get("doi")),
+                ("Relevance score", metadata.get("relevance_score")),
+            ]
+            output.append(f"\n---\n### {index}. {title}")
+            for label, value in fields:
+                output.append(
+                    f"- **{label}:** {value if value is not None and value != '' else 'N/A'}"
+                )
+            pdf_url = metadata.get("pdf_url")
+            if pdf_url:
+                output.append(f"- **PDF:** [View PDF]({pdf_url})")
+
+        output.append(
+            "\n---\n**How to select papers:**\n"
+            "- First and third\n"
+            "- Paper number 2\n"
+            "- All papers\n"
+            "- All except paper 3\n"
+            "- Search for more papers\n"
+            "- Or just ask a question about the current topic"
+        )
+        return "\n".join(output)
+
+    def search_openalex(self, topic, limit):
+        # Reject unexpected search results instead of silently using them.
+        if limit <= 0:
+            return []
+        print(f"[OPENALEX] searching topic={topic!r} limit={limit}")
+        result = openALex_search.invoke({"topic": topic, "limit": limit})
+        if not isinstance(result, list):
+            raise TypeError("openALex_search did not return a list of papers.")
+        papers = [paper for paper in result if isinstance(paper, dict)]
+        print(f"[OPENALEX] got {len(papers)} raw paper(s) for {topic!r}")
+        return papers
     # Find candidate papers before asking the user which ones to process.
     def __call__(self, state):
         query_expansion = self._dependencies["query_expansion"]
@@ -360,11 +216,11 @@ class FreshnessSearchAgent(FreshnessAgent):
             # Handle errors from the initial OpenAlex search.
             try:
                 # Search OpenAlex for the original topic first.
-                initial_results = search_openalex(
+                initial_results = self.search_openalex(
                     topic=original_query, limit=requested_count
                 )
                 # Add distinct results and remember the search query.
-                papers = merge_unique_papers(papers, initial_results)
+                papers = self.merge_unique_papers(papers, initial_results)
                 # Save the original query only once in the search history.
                 if original_query not in previous_queries:
                     # Preserve the query to prevent duplicate expansions.
@@ -391,12 +247,12 @@ class FreshnessSearchAgent(FreshnessAgent):
             # Handle errors from query expansion and the additional search.
             try:
                 # Generate a new query based on the topic and previous attempts.
-                expanded_result = query_expansion.invoke({
+                expanded_result = PauseController.invoke_tool_with_pause(query_expansion, {
                     "original_topic": original_query,
                     "previous_queries": previous_queries,
                 })
                 # Convert the expansion response into a query string.
-                expanded_query = extract_llm_text(expanded_result).strip()
+                expanded_query = self.extract_llm_text(expanded_result).strip()
                 # Show the query that will be searched.
                 print(f"[FRESHNESS] expanded_query={expanded_query!r}")
                 # Stop if expansion returned nothing new.
@@ -410,13 +266,13 @@ class FreshnessSearchAgent(FreshnessAgent):
                 # Update expansion_attempts with the current result.
                 expansion_attempts += 1
                 # Search OpenAlex for additional candidates.
-                new_results = search_openalex(
+                new_results = self.search_openalex(
                     topic=expanded_query, limit=remaining_count
                 )
                 # Measure the additions after deduplicating the returned papers.
                 before = len(papers)
                 # Add unique results without duplicating earlier papers.
-                papers = merge_unique_papers(papers, new_results)
+                papers = self.merge_unique_papers(papers, new_results)
                 # Report how many papers this expansion added.
                 print(f"[FRESHNESS] expansion added {len(papers) - before} "
                       f"new paper(s), total={len(papers)}")
@@ -446,7 +302,7 @@ class FreshnessSearchAgent(FreshnessAgent):
             }
 
         # Prepare the candidate list shown to the user.
-        paper_list_message = format_papers_for_user(
+        paper_list_message = self.format_papers_for_user(
             papers, requested_count=target_count
         )
         # Log that discovery finished and a user choice is now needed.
@@ -469,81 +325,231 @@ def create_freshness_search_node(query_expansion):
     return FreshnessSearchAgent(query_expansion)
 
 
-def interpret_paper_selection(llm, papers, user_message):
-    # Limit selections to papers shown to the user.
-    candidates = get_selection_context(papers)
-
-    system_prompt = """
-You are a paper-selection assistant.
-
-Classify the user's message into exactly ONE action:
-
-1. "select" — chose specific papers.
-   Return: {"action": "select", "selected_numbers": [ints], "message": "..."}
-
-2. "search_more" — wants more papers.
-   Return: {"action": "search_more", "selected_numbers": [], "message": "..."}
-
-3. "answer_question" — asking about the topic or a specific paper.
-   If the question references SPECIFIC papers by number ("paper 2",
-   "papers 1 and 4"), include those numbers in "selected_numbers".
-   Return: {"action": "answer_question", "selected_numbers": [ints], "message": "..."}
-
-4. "new_query" — changed topic completely.
-   Return: {"action": "new_query", "selected_numbers": [], "message": "..."}
-
-5. "clarify" — genuinely ambiguous.
-   Return: {"action": "clarify", "selected_numbers": [], "message": "..."}
-
-RULES:
-- NEGATIVE SELECTION: "all except 3" → remaining numbers.
-- Never invent paper numbers.
-- Return only valid JSON.
-
-EXAMPLES:
-
-"3,1,4" → {"action": "select", "selected_numbers": [3,1,4], "message": "..."}
-"the first and third" → {"action": "select", "selected_numbers": [1,3], "message": "..."}
-"all except paper 3" → {"action": "select", "selected_numbers": [1,2,4,5,...], "message": "..."}
-"search for more papers" → {"action": "search_more", "selected_numbers": [], "message": "..."}
-"what does paper 2 say?" → {"action": "answer_question", "selected_numbers": [2], "message": "..."}
-"explain transformers" → {"action": "answer_question", "selected_numbers": [], "message": "..."}
-"forget these, search image classification" → {"action": "new_query", "selected_numbers": [], "message": "..."}
-"""
-
-    human_prompt = f"""
-CANDIDATE PAPERS:
-
-{json.dumps(candidates, ensure_ascii=False, default=str, indent=2)}
-
-USER'S MESSAGE:
-
-{user_message}
-
-Classify and return JSON only.
-"""
-
-    response = llm.invoke([
-        SystemMessage(content=system_prompt),
-        HumanMessage(content=human_prompt),
-    ])
-    raw_response = extract_llm_text(response)
-
-    print("\n========== PAPER SELECTION INTERPRETATION ==========")
-    print(f"User selection: {user_message}")
-    print(f"LLM raw response: {raw_response}")
-    print("=====================================================\n")
-
-    decision = parse_json_response(raw_response)
-    normalized = normalize_selection_decision(decision, paper_count=len(papers))
-    print(f"[SELECTION] normalized decision: {normalized}")
-    return normalized
 
 
 class FreshnessSelectionAgent(FreshnessAgent):
     def __init__(self, llm, query_expansion):
         super().__init__("freshness_selection", query_expansion, llm)
 
+
+
+
+
+
+    def interpret_paper_selection(self, llm, papers, user_message):
+        # Limit selections to papers shown to the user.
+        candidates = [
+            {"number": index, "metadata": paper.get("metadata", paper)}
+            for index, paper in enumerate(papers, start=1)
+        ]
+
+        system_prompt = """
+    You are a paper-selection assistant.
+
+    Classify the user's message into exactly ONE action:
+
+    1. "select" — chose specific papers.
+       Return: {"action": "select", "selected_numbers": [ints], "message": "..."}
+
+    2. "search_more" — wants more papers.
+       Return: {"action": "search_more", "selected_numbers": [], "message": "..."}
+
+    3. "answer_question" — asking about the topic or a specific paper.
+       If the question references SPECIFIC papers by number ("paper 2",
+       "papers 1 and 4"), include those numbers in "selected_numbers".
+       Return: {"action": "answer_question", "selected_numbers": [ints], "message": "..."}
+
+    4. "new_query" — changed topic completely.
+       Return: {"action": "new_query", "selected_numbers": [], "message": "..."}
+
+    5. "clarify" — genuinely ambiguous.
+       Return: {"action": "clarify", "selected_numbers": [], "message": "..."}
+
+    RULES:
+    - NEGATIVE SELECTION: "all except 3" → remaining numbers.
+    - Never invent paper numbers.
+    - Return only valid JSON.
+
+    EXAMPLES:
+
+    "3,1,4" → {"action": "select", "selected_numbers": [3,1,4], "message": "..."}
+    "the first and third" → {"action": "select", "selected_numbers": [1,3], "message": "..."}
+    "all except paper 3" → {"action": "select", "selected_numbers": [1,2,4,5,...], "message": "..."}
+    "search for more papers" → {"action": "search_more", "selected_numbers": [], "message": "..."}
+    "what does paper 2 say?" → {"action": "answer_question", "selected_numbers": [2], "message": "..."}
+    "explain transformers" → {"action": "answer_question", "selected_numbers": [], "message": "..."}
+    "forget these, search image classification" → {"action": "new_query", "selected_numbers": [], "message": "..."}
+    """
+
+        human_prompt = f"""
+    CANDIDATE PAPERS:
+
+    {json.dumps(candidates, ensure_ascii=False, default=str, indent=2)}
+
+    USER'S MESSAGE:
+
+    {user_message}
+
+    Classify and return JSON only.
+    """
+
+        response = PauseController.invoke_llm_with_pause(llm, [
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=human_prompt),
+        ])
+        raw_response = self.extract_llm_text(response)
+
+        print("\n========== PAPER SELECTION INTERPRETATION ==========")
+        print(f"User selection: {user_message}")
+        print(f"LLM raw response: {raw_response}")
+        print("=====================================================\n")
+
+        fence = chr(96) * 3
+        response_text = re.sub(
+            r"^" + fence + r"(?:json)?\s*",
+            "",
+            raw_response.strip(),
+            flags=re.IGNORECASE,
+        )
+        response_text = re.sub(r"\s*" + fence + r"$", "", response_text.strip())
+        try:
+            parsed_response = json.loads(response_text)
+            decision = parsed_response if isinstance(parsed_response, dict) else {}
+        except json.JSONDecodeError:
+            match = re.search(r"\{.*\}", response_text, re.DOTALL)
+            if match:
+                try:
+                    parsed_response = json.loads(match.group())
+                    decision = parsed_response if isinstance(parsed_response, dict) else {}
+                except json.JSONDecodeError:
+                    decision = {}
+            else:
+                decision = {}
+
+        paper_count = len(papers)
+        if not isinstance(decision, dict):
+            normalized = {
+                "action": "clarify",
+                "selected_numbers": [],
+                "message": "Please clarify which papers you want to use.",
+            }
+        else:
+            action = str(decision.get("action", "")).strip().lower()
+            if action in {
+                "answer_question", "question", "ask_question",
+                "related_question", "follow_up", "ask",
+            }:
+                raw_numbers = decision.get(
+                    "selected_numbers",
+                    decision.get(
+                        "paper_numbers",
+                        decision.get(
+                            "selected_indices", decision.get("selected_papers", [])
+                        ),
+                    ),
+                )
+                if isinstance(raw_numbers, str):
+                    raw_numbers = re.findall(r"\d+", raw_numbers)
+                elif isinstance(raw_numbers, (int, float)):
+                    raw_numbers = [raw_numbers]
+                selected_numbers = []
+                if isinstance(raw_numbers, list):
+                    for item in raw_numbers:
+                        if isinstance(item, dict):
+                            item = (
+                                item.get("number") or item.get("paper_number")
+                                or item.get("index")
+                            )
+                        if item is None:
+                            continue
+                        try:
+                            number = int(item)
+                        except (ValueError, TypeError):
+                            continue
+                        if 1 <= number <= paper_count and number not in selected_numbers:
+                            selected_numbers.append(number)
+                normalized = {
+                    "action": "answer_question",
+                    "selected_numbers": selected_numbers,
+                    "message": str(decision.get("message", "Let me look that up.")),
+                }
+            elif action in {
+                "new_query", "new_topic", "change_topic",
+                "different_topic", "different_question", "switch_topic",
+            }:
+                normalized = {
+                    "action": "new_query",
+                    "selected_numbers": [],
+                    "message": str(decision.get("message", "")),
+                }
+            else:
+                if action in {"select_papers", "selection", "selected", "choose"}:
+                    action = "select"
+                if action in {"more", "search", "find_more", "search_for_more"}:
+                    action = "search_more"
+
+                if action == "search_more":
+                    normalized = {
+                        "action": "search_more",
+                        "selected_numbers": [],
+                        "message": str(
+                            decision.get("message", "I will search for more papers.")
+                        ),
+                    }
+                else:
+                    raw_numbers = decision.get(
+                        "selected_numbers",
+                        decision.get(
+                            "paper_numbers",
+                            decision.get(
+                                "selected_indices",
+                                decision.get("selected_papers", []),
+                            ),
+                        ),
+                    )
+                    if isinstance(raw_numbers, str):
+                        raw_numbers = re.findall(r"\d+", raw_numbers)
+                    elif isinstance(raw_numbers, (int, float)):
+                        raw_numbers = [raw_numbers]
+                    selected_numbers = []
+                    if isinstance(raw_numbers, list):
+                        for item in raw_numbers:
+                            if isinstance(item, dict):
+                                item = (
+                                    item.get("number") or item.get("paper_number")
+                                    or item.get("index")
+                                )
+                            if item is None:
+                                continue
+                            try:
+                                number = int(item)
+                            except (ValueError, TypeError):
+                                continue
+                            if 1 <= number <= paper_count and number not in selected_numbers:
+                                selected_numbers.append(number)
+
+                    if selected_numbers and action != "clarify":
+                        action = "select"
+                    if action == "select" and selected_numbers:
+                        normalized = {
+                            "action": "select",
+                            "selected_numbers": selected_numbers,
+                            "message": str(
+                                decision.get("message", "Selected papers identified.")
+                            ),
+                        }
+                    else:
+                        normalized = {
+                            "action": "clarify",
+                            "selected_numbers": [],
+                            "message": str(decision.get(
+                                "message",
+                                "I couldn't identify your intended papers. Please clarify.",
+                            )),
+                        }
+
+        print(f"[SELECTION] normalized decision: {normalized}")
+        return normalized
     # Wait for the user to choose papers before processing them.
     def __call__(self, state):
         llm = self._dependencies["llm"]
@@ -593,7 +599,10 @@ class FreshnessSelectionAgent(FreshnessAgent):
             user_message = interrupt({
                 "type": "paper_selection",
                 "message": clarification_message,
-                "papers": get_selection_context(papers),
+                "papers": [
+                    {"number": index, "metadata": paper.get("metadata", paper)}
+                    for index, paper in enumerate(papers, start=1)
+                ],
             })
             # Log the response received when the graph resumes.
             print(f"[SELECTION] interrupt resumed with: {user_message!r}")
@@ -605,7 +614,7 @@ class FreshnessSelectionAgent(FreshnessAgent):
             # Handle errors while interpreting the user's selection.
             try:
                 # Convert the user's natural-language reply into a selection action.
-                decision = interpret_paper_selection(
+                decision = self.interpret_paper_selection(
                     llm=llm, papers=papers, user_message=user_message
                 )
             except Exception as exc:
@@ -669,13 +678,13 @@ class FreshnessSelectionAgent(FreshnessAgent):
                     existing_selected = state.get("selected_papers", []) or []
                     # Build identities so repeated references do not trigger duplicate scraping.
                     existing_identities = {
-                        get_paper_identity(p) for p in existing_processed
-                        if get_paper_identity(p)
+                        self.get_paper_identity(p) for p in existing_processed
+                        if self.get_paper_identity(p)
                     }
                     # Keep only papers that still need their content extracted.
                     to_scrape = [
                         p for p in referred_papers
-                        if get_paper_identity(p) not in existing_identities
+                        if self.get_paper_identity(p) not in existing_identities
                     ]
 
                     # Collect successfully scraped papers for indexing.
@@ -685,7 +694,7 @@ class FreshnessSelectionAgent(FreshnessAgent):
                         # Handle scrape failures without losing the follow-up.
                         try:
                             # Scrape newly referenced papers before retrieval.
-                            scrape_result = scrape_selected_papers.invoke(
+                            scrape_result = PauseController.invoke_tool_with_pause(scrape_selected_papers,
                                 {"papers": to_scrape}
                             )
                             # Read successful scrape results from the tool response.
@@ -708,7 +717,7 @@ class FreshnessSelectionAgent(FreshnessAgent):
                         # Handle indexing failures without losing the follow-up.
                         try:
                             # Index new paper text so retrieval can answer the follow-up.
-                            ingestion_result = ingest_academic_papers.invoke(
+                            ingestion_result = PauseController.invoke_tool_with_pause(ingest_academic_papers,
                                 {"scraped_papers": scraped_papers}
                             )
                             # Ignore malformed tool output rather than storing the wrong shape.
@@ -723,11 +732,11 @@ class FreshnessSelectionAgent(FreshnessAgent):
                             print(f"[SELECTION] ingestion failed: {exc}")
 
                     # Keep both the prior selection and the newly referenced papers.
-                    all_selected = merge_unique_papers(
+                    all_selected = self.merge_unique_papers(
                         existing_selected, referred_papers
                     )
                     # Keep the prior processed records and any newly scraped records.
-                    all_processed = merge_unique_papers(
+                    all_processed = self.merge_unique_papers(
                         existing_processed, scraped_papers
                     )
                     # Merge chunk counts so existing ingestion details remain available.
@@ -855,13 +864,13 @@ class FreshnessSelectionAgent(FreshnessAgent):
 
         # Build IDs for previously processed papers.
         existing_identities = {
-            get_paper_identity(p) for p in existing_processed
-            if get_paper_identity(p)
+            self.get_paper_identity(p) for p in existing_processed
+            if self.get_paper_identity(p)
         }
         # Select only records that still need scraping.
         to_scrape = [
             p for p in selected_papers
-            if get_paper_identity(p) not in existing_identities
+            if self.get_paper_identity(p) not in existing_identities
         ]
         # Log how many new papers need extraction.
         print(f"[SELECTION] to_scrape={len(to_scrape)}")
@@ -880,7 +889,9 @@ class FreshnessSelectionAgent(FreshnessAgent):
             # Handle errors from scraping newly selected papers.
             try:
                 # Extract text from newly selected papers.
-                scrape_result = scrape_selected_papers.invoke({"papers": to_scrape})
+                scrape_result = PauseController.invoke_tool_with_pause(
+                    scrape_selected_papers, {"papers": to_scrape}
+                )
                 # Reject unexpected tool output rather than misreading its fields.
                 if not isinstance(scrape_result, dict):
                     # Reject tool output that does not contain expected result fields.
@@ -935,7 +946,7 @@ class FreshnessSelectionAgent(FreshnessAgent):
             # Handle errors from adding paper text to the retrieval index.
             try:
                 # Add extracted paper text to the academic retrieval store.
-                raw_ingestion = ingest_academic_papers.invoke(
+                raw_ingestion = PauseController.invoke_tool_with_pause(ingest_academic_papers,
                     {"scraped_papers": scraped_papers}
                 )
                 # Keep only structured ingestion results.
@@ -951,7 +962,7 @@ class FreshnessSelectionAgent(FreshnessAgent):
                 # Return the indexing failure so retrieval does not run on missing chunks.
                 return {
                     "selected_papers": selected_papers,
-                    "processed_papers": merge_unique_papers(
+                    "processed_papers": self.merge_unique_papers(
                         existing_processed, scraped_papers
                     ),
                     "failed_papers": failed_papers,
@@ -964,9 +975,9 @@ class FreshnessSelectionAgent(FreshnessAgent):
 
         # Keep earlier paper choices when adding the new ones.
         # Combine old and new selections without duplicates.
-        all_selected = merge_unique_papers(existing_selected, selected_papers)
+        all_selected = self.merge_unique_papers(existing_selected, selected_papers)
         # Combine old and newly processed records without duplicates.
-        all_processed = merge_unique_papers(existing_processed, scraped_papers)
+        all_processed = self.merge_unique_papers(existing_processed, scraped_papers)
 
         # Carry existing chunk counts forward and add counts from this ingestion.
         existing_ingested = dict(state.get("ingested_paper_chunks") or {})

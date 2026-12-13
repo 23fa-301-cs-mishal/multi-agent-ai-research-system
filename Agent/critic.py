@@ -1,9 +1,8 @@
 
-from Agent.node import AgentNode
+from Agent.node import AgentNode, PauseController
 import json
 import re
 import math
-from typing import Any
 
 from langchain_core.messages import SystemMessage, HumanMessage
 
@@ -28,245 +27,182 @@ MAX_JSON_ATTEMPTS = 2
 BLOCKING_SEVERITIES = {"critical", "major"}
 
 
-def extract_response_text(response):
-    # Handle different response formats before parsing.
-    content = getattr(response, "content", response)
+class CriticAgent(AgentNode):
+    def prepare_review_context(self, state):
+        # Prepare the evidence and retrieval data used throughout the review.
+        evidence_chunks = state.get("source_evidence_chunks", []) or []
+        formatted = []
+        for index, chunk in enumerate(evidence_chunks, start=1):
+            if not isinstance(chunk, dict):
+                continue
+            content = chunk.get("content", "")
+            metadata = chunk.get("metadata", {}) or {}
+            pm = metadata.get("paper_metadata", {}) or {}
+            formatted.append(f"""
+            ACADEMIC EVIDENCE CHUNK {index}
 
-    if isinstance(content, str):
-        return content
+            Chunk ID: {metadata.get('chunk_id', 'Unknown')}
+            Paper Title: {pm.get('title', 'Unknown paper')}
+            Authors: {pm.get('authors', [])}
+            Publication Year: {pm.get('year', 'Unknown')}
+            DOI: {pm.get('doi', 'Not available')}
+            Source URL: {metadata.get('source', 'Unknown')}
 
-    if isinstance(content, list):
-        parts = []
-        for item in content:
-            if isinstance(item, dict):
-                parts.append(str(item.get("text", "")))
-            else:
-                parts.append(str(item))
-        return "\n".join(parts)
+            ORIGINAL CHUNK CONTENT:
+            {content}
+            """)
+        academic_evidence = (
+            "\n".join(formatted)
+            if evidence_chunks
+            else "No original academic evidence chunks were provided."
+        )
 
-    return str(content)
+        txt = str(state.get("uploaded_document_text", "")).strip()
+        document_evidence = (
+            "ORIGINAL UPLOADED-DOCUMENT EVIDENCE:\n\n" + txt
+            if txt
+            else "No uploaded-document evidence was provided."
+        )
+        academic_statistics = state.get("academic_rag_statistics", {}) or {}
+        rag_statistics = {
+            "papers_avg": state.get("papers_avg", 0.0),
+            "chunks_avg": state.get("chunks_avg", 0.0),
+            "paper_coverage": state.get("paper_coverage", 0.0),
+            "quality_score": state.get("quality_score", 0.0),
+            "academic_rag_statistics": academic_statistics,
+        }
+        quality_score = rag_statistics.get("quality_score", 0.0)
+        rag_score = float(quality_score or 0.0) / 10.0
+        if not math.isfinite(rag_score):
+            rag_score = 0.0
+        rag_score = max(0.0, min(1.0, rag_score))
 
+        return (
+            evidence_chunks,
+            academic_evidence,
+            document_evidence,
+            rag_statistics,
+            rag_score,
+        )
 
-def extract_json_object(text):
-    # Find the full JSON object, including braces inside quoted strings.
-    start = text.find("{")
-    if start == -1:
-        raise ValueError("No JSON object found in critic response.")
+    def parse_and_validate_evaluation(self, response_text):
+        # Parse one model response and validate it before scoring.
+        cleaned = str(response_text).strip()
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
 
-    depth = 0
-    in_string = False
-    escaped = False
+        start = cleaned.find("{")
+        if start == -1:
+            raise ValueError("No JSON object found in critic response.")
 
-    for index in range(start, len(text)):
-        char = text[index]
-
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
+        depth = 0
+        in_string = False
+        escaped = False
+        end = None
+        for index in range(start, len(cleaned)):
+            char = cleaned[index]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
             elif char == '"':
-                in_string = False
-        else:
-            if char == '"':
                 in_string = True
             elif char == "{":
                 depth += 1
             elif char == "}":
                 depth -= 1
                 if depth == 0:
-                    return text[start:index + 1]
+                    end = index + 1
+                    break
 
-    raise ValueError("Critic returned an incomplete JSON object.")
+        if end is None:
+            raise ValueError("Critic returned an incomplete JSON object.")
 
+        json_text = cleaned[start:end]
+        try:
+            evaluation = json.loads(json_text)
+        except json.JSONDecodeError:
+            # Repair trailing commas without changing quoted text.
+            repaired = []
+            in_string = False
+            escaped = False
+            index = 0
+            while index < len(json_text):
+                char = json_text[index]
+                if in_string:
+                    repaired.append(char)
+                    if escaped:
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == '"':
+                        in_string = False
+                    index += 1
+                    continue
 
-def remove_trailing_commas(text):
-    # Remove trailing commas without changing quoted text.
-    result = []
-    in_string = False
-    escaped = False
-    index = 0
+                if char == '"':
+                    in_string = True
+                    repaired.append(char)
+                    index += 1
+                    continue
 
-    while index < len(text):
-        char = text[index]
+                if char == ",":
+                    lookahead = index + 1
+                    while lookahead < len(json_text) and json_text[lookahead].isspace():
+                        lookahead += 1
+                    if lookahead < len(json_text) and json_text[lookahead] in "}]":
+                        index += 1
+                        continue
 
-        if in_string:
-            result.append(char)
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-            index += 1
-            continue
-
-        if char == '"':
-            in_string = True
-            result.append(char)
-            index += 1
-            continue
-
-        if char == ",":
-            lookahead = index + 1
-            while lookahead < len(text) and text[lookahead].isspace():
-                lookahead += 1
-            if lookahead < len(text) and text[lookahead] in "}]":
+                repaired.append(char)
                 index += 1
-                continue
 
-        result.append(char)
-        index += 1
+            try:
+                evaluation = json.loads("".join(repaired))
+            except json.JSONDecodeError as error:
+                raise ValueError(f"Critic returned invalid JSON: {error}") from error
 
-    return "".join(result)
+        if not isinstance(evaluation, dict):
+            raise ValueError("Critic evaluation must be a JSON object.")
 
+        criteria = evaluation.get("criteria")
+        issues = evaluation.get("issues", [])
+        if not isinstance(criteria, dict):
+            raise ValueError("Critic criteria must be a JSON object.")
+        if not isinstance(issues, list):
+            raise ValueError("Critic issues must be a JSON list.")
 
-def parse_json_response(response_text):
-    # Repair simple formatting issues but reject incomplete evaluations.
-    cleaned = str(response_text).strip()
-    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\s*```$", "", cleaned)
+        for criterion in EVALUATION_WEIGHTS:
+            if criterion not in criteria:
+                raise ValueError(f"Missing criterion: {criterion}")
 
-    json_text = extract_json_object(cleaned)
+            criterion_data = criteria[criterion]
+            if not isinstance(criterion_data, dict):
+                raise ValueError(f"Invalid criterion structure: {criterion}")
+            if "score" not in criterion_data:
+                raise ValueError(f"Missing score for criterion: {criterion}")
+            if "reason" not in criterion_data:
+                raise ValueError(f"Missing reason for criterion: {criterion}")
 
-    try:
-        return json.loads(json_text)
-    except json.JSONDecodeError:
-        repaired_text = remove_trailing_commas(json_text)
-        try:
-            return json.loads(repaired_text)
-        except json.JSONDecodeError as error:
-            raise ValueError(f"Critic returned invalid JSON: {error}") from error
+            try:
+                score = float(criterion_data["score"])
+                if not math.isfinite(score):
+                    raise ValueError()
+            except (TypeError, ValueError):
+                raise ValueError(f"Invalid score for criterion: {criterion}")
 
+        return evaluation, criteria, issues
 
-def validate_evaluation(evaluation):
-    # Require every score so incomplete reviews are not treated as valid.
-    if not isinstance(evaluation, dict):
-        raise ValueError("Critic evaluation must be a JSON object.")
+    def build_critic_prompt(
+        self, report, academic_evidence, document_evidence, rag_statistics
+    ):
+        return f"""\
+Evaluate the report using the criteria and evidence below. Do not rewrite it; give the Writer paragraph-specific, actionable feedback.
 
-    criteria = evaluation.get("criteria")
-    issues = evaluation.get("issues", [])
-
-    if not isinstance(criteria, dict):
-        raise ValueError("Critic criteria must be a JSON object.")
-
-    if not isinstance(issues, list):
-        raise ValueError("Critic issues must be a JSON list.")
-
-    for criterion in EVALUATION_WEIGHTS:
-        if criterion not in criteria:
-            raise ValueError(f"Missing criterion: {criterion}")
-
-        criterion_data = criteria[criterion]
-        if not isinstance(criterion_data, dict):
-            raise ValueError(f"Invalid criterion structure: {criterion}")
-        if "score" not in criterion_data:
-            raise ValueError(f"Missing score for criterion: {criterion}")
-        if "reason" not in criterion_data:
-            raise ValueError(f"Missing reason for criterion: {criterion}")
-
-        try:
-            score = float(criterion_data["score"])
-            if not math.isfinite(score):
-                raise ValueError()
-        except (TypeError, ValueError):
-            raise ValueError(f"Invalid score for criterion: {criterion}")
-
-    return criteria, issues
-
-
-def normalize_score(value):
-    # Keep scores between zero and one.
-    try:
-        score = float(value)
-        if not math.isfinite(score):
-            return 0.0
-    except (TypeError, ValueError):
-        return 0.0
-    return max(0.0, min(1.0, score))
-
-
-def is_blocking(issue):
-    # Block approval only for critical or major issues.
-    if not isinstance(issue, dict):
-        return False
-    sev = str(issue.get("severity", "Major")).strip().lower()
-    return sev in BLOCKING_SEVERITIES
-
-
-def prepare_source_evidence(evidence_chunks):
-    # Give the critic source text to check the report's claims.
-    if not evidence_chunks:
-        return "No original academic evidence chunks were provided."
-
-    formatted = []
-    for index, chunk in enumerate(evidence_chunks, start=1):
-        if not isinstance(chunk, dict):
-            continue
-        content = chunk.get("content", "")
-        metadata = chunk.get("metadata", {}) or {}
-        pm = metadata.get("paper_metadata", {}) or {}
-        formatted.append(f"""
-ACADEMIC EVIDENCE CHUNK {index}
-
-Chunk ID: {metadata.get('chunk_id', 'Unknown')}
-Paper Title: {pm.get('title', 'Unknown paper')}
-Authors: {pm.get('authors', [])}
-Publication Year: {pm.get('year', 'Unknown')}
-DOI: {pm.get('doi', 'Not available')}
-Source URL: {metadata.get('source', 'Unknown')}
-
-ORIGINAL CHUNK CONTENT:
-{content}
-""")
-    return "\n".join(formatted)
-
-
-def prepare_document_evidence(state):
-    # Label uploaded text so it is distinct from research papers.
-    txt = str(state.get("uploaded_document_text", "")).strip()
-    if not txt:
-        return "No uploaded-document evidence was provided."
-    return "ORIGINAL UPLOADED-DOCUMENT EVIDENCE:\n\n" + txt
-
-
-def prepare_rag_statistics(state):
-    # Pass retrieval scores to the critic for evaluation.
-    academic_statistics = state.get("academic_rag_statistics", {}) or {}
-    return {
-        "papers_avg": state.get("papers_avg", 0.0),
-        "chunks_avg": state.get("chunks_avg", 0.0),
-        "paper_coverage": state.get("paper_coverage", 0.0),
-        "quality_score": state.get("quality_score", 0.0),
-        "academic_rag_statistics": academic_statistics,
-    }
-
-
-def calculate_rag_score(rag_statistics):
-    # Convert the retrieval score to the same zero-to-one scale as other scores.
-    quality_score = rag_statistics.get("quality_score", 0.0)
-    return normalize_score(float(quality_score or 0.0) / 10.0)
-
-
-def build_critic_prompt(report, academic_evidence, document_evidence, rag_statistics):
-    # Give the critic clear evidence, scoring, and feedback rules.
-    return f"""
-Evaluate the following academic research report.
-
-You are the Critic Agent of an AI Multi-Agent Research System.
-
-Your responsibility is to evaluate the report using:
-1. Original academic retrieval evidence.
-2. Original uploaded-document evidence.
-3. Existing Academic RAG retrieval statistics.
-
-Do not rewrite the report yourself.
-Identify problems and provide PARAGRAPH-WISE, ACTIONABLE feedback for the Writer.
-
-=========================================================
 A. EVALUATION CRITERIA
-=========================================================
-
 1. Evidence Support and Factual Accuracy (25%)
 2. RAG Retrieval Quality and Evidence Coverage (15%)
 3. IEEE Citations and References (15%)
@@ -277,98 +213,38 @@ A. EVALUATION CRITERIA
 RAG statistics:
 {json.dumps(rag_statistics, indent=2, default=str)}
 
-=========================================================
-B. ORIGINAL ACADEMIC RESEARCH EVIDENCE
-=========================================================
-
-Verify the Writer's academic claims against these original chunks.
-Do not assume a claim is correct merely because the Writer included a citation.
-
-=========================================================
-PARAGRAPH-WISE FEEDBACK RULES
-=========================================================
-
-Each issue you raise MUST be tied to a specific paragraph of the
-report so the Writer can make a surgical fix. For every issue,
-fill in ALL of the following fields:
-
-  section
-      The heading or subsection where the issue appears.
-      Example: "5.2 Qualitative Comparisons"
-
-  paragraph_excerpt
-      The EXACT verbatim text from the report containing the
-      problem. Copy 1-3 sentences word for word. Do NOT paraphrase.
-      This is how the Writer will find the paragraph.
-
-  problematic_claim
-      The specific assertion within paragraph_excerpt that is
-      unsupported, wrong, or misrepresented.
-
-  chunk_id / source / actual_evidence
-      If the issue is evidence-related, give the chunk ID, the
-      paper title, and what the chunk actually says.
-
-  explanation
-      One sentence: why the claim is wrong or unsupported.
-
-  suggested_correction
-      One sentence: how the paragraph should be fixed.
-
-  suggested_rewrite
-      The EXACT replacement paragraph or sentences the Writer
-      should copy in place of paragraph_excerpt. This is what the
-      Writer will use verbatim, so make it a complete, correct,
-      evidence-supported replacement. If you cannot draft one,
-      write "(no rewrite provided)" and rely on suggested_correction.
-
-  severity
-      Critical / Major / Minor
+B. ISSUE REQUIREMENTS
+Every issue must refer to a specific report paragraph and include:
+- section: the relevant heading or subsection.
+- paragraph_excerpt: the exact 1-3 sentences containing the problem; do not paraphrase.
+- problematic_claim: the unsupported, incorrect, or misrepresented claim in that excerpt.
+- chunk_id, source, actual_evidence: for evidence-related issues, identify the source chunk, paper title, and relevant evidence.
+- explanation: one sentence explaining the problem.
+- suggested_correction: one sentence describing how to fix it.
+- suggested_rewrite: a complete, evidence-supported replacement paragraph. If none can be provided, use "(no rewrite provided)".
+- severity: Critical, Major, or Minor.
 
 Rules:
-- Do NOT fabricate chunk IDs, sources, or evidence.
-- Do NOT quote text that does not appear in the report.
-- Max 10 issues per pass. If more, prioritise Critical > Major > Minor.
-- Reasoning must be ONE sentence per field.
-- References are generated automatically by an upstream
-  citation tool from OpenAlex metadata, not by the Writer.
-  Never raise an issue about missing DOI, page numbers,
-  issue numbers, volume, month, or IEEE formatting in a
-  reference entry — the Writer cannot change these. Only
-  flag a reference if it cites a paper that does not appear
-  in Section C.
+- Do not invent evidence, sources, or chunk IDs, and do not quote text absent from the report.
+- Return at most 10 issues, prioritizing Critical over Major over Minor.
+- Keep each reasoning field to one sentence.
+- References come from OpenAlex metadata, not the Writer. Do not flag missing DOI, page, issue, volume, month, or IEEE formatting details. Only flag a reference that cites a paper absent from the provided academic evidence.
+- Check academic claims against the evidence; a citation alone does not establish that a claim is correct.
 
-=========================================================
 C. ORIGINAL ACADEMIC RESEARCH EVIDENCE
-=========================================================
-
 {academic_evidence}
 
-=========================================================
 D. ORIGINAL UPLOADED-DOCUMENT EVIDENCE
-=========================================================
-
 {document_evidence}
 
-=========================================================
 E. COMPLETE WRITER REPORT
-=========================================================
-
 {report}
 
-=========================================================
-F. SCORING INSTRUCTIONS
-=========================================================
+F. SCORING
+Score each criterion from 0 to 1 and explain each score. Do not calculate an overall weighted score.
 
-For each criterion, provide a score between 0 and 1.
-Provide a clear explanation for every criterion score.
-Do not calculate or provide your own overall weighted score.
-
-=========================================================
-G. OUTPUT FORMAT
-=========================================================
-
-Return ONLY valid JSON:
+G. REQUIRED JSON
+Return only valid JSON, with no Markdown fences or additional text:
 {{
     "criteria": {{
         "evidence_support": {{"score": 0.0, "reason": ""}},
@@ -395,15 +271,11 @@ Return ONLY valid JSON:
     "overall_observations": "",
     "improvement_priorities": []
 }}
-
-Do not include Markdown fences or additional text.
 """
 
-
-# Create the report-review node using the configured language model.
-class CriticAgent(AgentNode):
     def __init__(self, llm):
         super().__init__("critic", llm=llm)
+
     # Review reports and report when the evaluation cannot be completed.
     def __call__(self, state: ResearchState) -> dict:
         llm = self._dependencies["llm"]
@@ -430,34 +302,27 @@ class CriticAgent(AgentNode):
                 "quality_target_met": False,
             }
 
-        # Load the evidence and retrieval scores that will ground the review.
-        evidence_chunks = state.get("source_evidence_chunks", []) or []
-        # Format academic chunks for claim checking.
-        academic_evidence = prepare_source_evidence(evidence_chunks)
-        # Format uploaded text separately from scholarly evidence.
-        document_evidence = prepare_document_evidence(state)
-        # Collect retrieval statistics for scoring.
-        rag_statistics = prepare_rag_statistics(state)
-        # Convert retrieval quality to the same scale used by other criteria.
-        rag_score = calculate_rag_score(rag_statistics)
+        # Prepare evidence and retrieval data in one coherent review context.
+        (
+            evidence_chunks,
+            academic_evidence,
+            document_evidence,
+            rag_statistics,
+            rag_score,
+        ) = self.prepare_review_context(state)
 
         # Build the full review request from the report and its evidence.
-        prompt = build_critic_prompt(
+        prompt = self.build_critic_prompt(
             report=report,
             academic_evidence=academic_evidence,
             document_evidence=document_evidence,
             rag_statistics=rag_statistics,
         )
 
-        # Set system-level rules so the model returns evidence-based structured feedback.
+        # Keep the role here; the user prompt contains the rubric and schema.
         system_message = SystemMessage(content=(
-            "You are a strict academic research report evaluation agent. "
-            "Verify claims against the provided original academic and "
-            "uploaded-document evidence. Never fabricate sources, chunk IDs, "
-            "or bibliographic details. For each issue, include the EXACT "
-            "paragraph text (paragraph_excerpt) from the report and a "
-            "suggested_rewrite the writer can use verbatim. Return only "
-            "valid JSON."
+            "You are the Critic Agent for an academic research system. "
+            "Follow the evaluation criteria and JSON schema in the user message."
         ))
 
         # Put report-specific criteria and evidence into the human message.
@@ -468,18 +333,14 @@ class CriticAgent(AgentNode):
 
         # Initialize review outputs so failed attempts cannot leave stale values.
         evaluation_valid = False
-        # Reserve a place for the parsed evaluation.
-        evaluation = None
+        # Keep a dictionary available until parsing succeeds or the error shape is built.
+        evaluation = {}
         # Initialize criteria so it is defined before any successful retry.
         criteria = {}
         # Start with no issues until a valid response is parsed.
         issues = []
         # Collect normalized criterion scores here.
         criterion_scores = {}
-        # Keep general observations empty until evaluation succeeds.
-        overall_observations = ""
-        # Keep improvement priorities empty until evaluation succeeds.
-        improvement_priorities = []
 
         # Keep the last parsing error and response for a possible repair attempt.
         last_error = None
@@ -500,45 +361,39 @@ class CriticAgent(AgentNode):
                         "\nCritic JSON formatting failed. "
                         "Requesting corrected JSON response..."
                     )
-                    # Ask for corrected JSON without changing the report or evidence.
-                    repair_message = HumanMessage(content=f"""
-Your previous response could not be parsed or did not
-contain all required evaluation fields.
+                    repair_message = HumanMessage(content=f"""\
+The previous response was invalid: {last_error}
+Correct it to follow the original prompt's JSON schema and instructions.
+Return only valid JSON with all six criteria and an issues list.
 
-Return a corrected evaluation in the exact JSON structure
-requested in the original evaluation prompt.
-
-Important:
-- Return ONLY valid JSON.
-- Use double quotes for all JSON keys and strings.
-- Do not include Markdown fences.
-- Do not omit any of the six evaluation criteria.
-- Every criterion must contain a numeric score and reason.
-- Keep the issues field as a JSON list.
-- Every issue must include paragraph_excerpt and suggested_rewrite.
-- Do not invent evidence or sources.
-- Evaluate the same report using the original instructions.
-
-Your previous response:
-{previous_response}
-
-Parsing/validation error:
-{last_error}
-""")
+Previous response:
+{previous_response}""")
                     # Include prior context so the correction stays tied to the same review.
                     messages = [system_message, human_message, repair_message]
 
                 # Request an evaluation from the language model.
-                response = llm.invoke(messages)
-                # Convert the provider response to text for JSON parsing.
-                response_text = extract_response_text(response)
+                response = PauseController.invoke_llm_with_pause(
+                    llm, messages
+                )
+                # Convert the provider response to text before parsing.
+                content = getattr(response, "content", response)
+                if isinstance(content, str):
+                    response_text = content
+                elif isinstance(content, list):
+                    response_text = "\n".join(
+                        str(item.get("text", "")) if isinstance(item, dict)
+                        else str(item)
+                        for item in content
+                    )
+                else:
+                    response_text = str(content)
                 # Save the response in case a repair prompt is needed.
                 previous_response = response_text
 
-                # Parse and validate the returned scores and issues.
-                parsed_evaluation = parse_json_response(response_text)
-                # Check that all required evaluation fields are present.
-                parsed_criteria, parsed_issues = validate_evaluation(parsed_evaluation)
+                # Parse and validate the returned scores and issues together.
+                parsed_evaluation, parsed_criteria, parsed_issues = (
+                    self.parse_and_validate_evaluation(response_text)
+                )
 
                 # Save the validated parts for scoring and routing.
                 evaluation = parsed_evaluation
@@ -580,20 +435,23 @@ Parsing/validation error:
                     }
                 else:
                     # Clamp model scores before they affect overall approval.
-                    criterion_scores[criterion] = normalize_score(
-                        criteria[criterion].get("score", 0.0)
+                    criterion_scores[criterion] = max(
+                        0.0,
+                        min(1.0, float(criteria[criterion].get("score", 0.0))),
                     )
                     # Store the normalized score in both score records.
                     criteria[criterion]["score"] = criterion_scores[criterion]
 
-            # Save the model's general observations and priorities when valid.
-            overall_observations = str(evaluation.get("overall_observations", "")) # type: ignore
-            # Read improvement priorities from the valid response.
-            improvement_priorities = evaluation.get("improvement_priorities", []) # type: ignore
-            # Discard malformed priorities rather than passing them to the writer.
-            if not isinstance(improvement_priorities, list):
-                # Use an empty list when the model returns priorities in the wrong shape.
-                improvement_priorities = []
+            # Keep optional model output fields in the returned evaluation shape.
+            evaluation["overall_observations"] = str(
+                evaluation.get("overall_observations", "")
+            )
+            improvement_priorities = evaluation.get("improvement_priorities", [])
+            evaluation["improvement_priorities"] = (
+                improvement_priorities
+                if isinstance(improvement_priorities, list)
+                else []
+            )
         else:
             # Log that no valid structured evaluation was produced.
             print("\nCRITIC ERROR: Structured evaluation failed after all attempts.")
@@ -617,11 +475,6 @@ Parsing/validation error:
             issues = []
             # Set every criterion score to zero because no valid scores were returned.
             criterion_scores = {c: 0.0 for c in EVALUATION_WEIGHTS}
-            # Keep the failure explanation for the final review state.
-            overall_observations = evaluation["overall_observations"]
-            # Keep the retry suggestion for display.
-            improvement_priorities = evaluation["improvement_priorities"]
-
         # Do not score an invalid evaluation.
         # Start at zero and compute a weighted score only for valid evaluations.
         weighted_score = 0.0
@@ -639,10 +492,19 @@ Parsing/validation error:
         # Read the maximum number of revisions allowed for this report.
         max_retries = state.get("max_retries", DEFAULT_MAX_RETRIES) or DEFAULT_MAX_RETRIES
 
-        # Separate issues that block approval from minor suggestions.
-        blocking_issues = [i for i in issues if is_blocking(i)]
-        # Keep minor issues separate because they do not block approval.
-        non_blocking_issues = [i for i in issues if not is_blocking(i)]
+        # Partition issues once so blocking checks stay in the review flow.
+        blocking_issues = []
+        non_blocking_issues = []
+        for issue in issues:
+            severity = (
+                str(issue.get("severity", "Major")).strip().lower()
+                if isinstance(issue, dict)
+                else ""
+            )
+            if severity in BLOCKING_SEVERITIES:
+                blocking_issues.append(issue)
+            else:
+                non_blocking_issues.append(issue)
 
         # Approve only if the score is high enough and no major issues remain.
         # Require a valid evaluation, sufficient score, and no blocking issues.
@@ -703,9 +565,6 @@ Parsing/validation error:
                 f"Maximum of {max_retries} revisions reached."
             )
 
-        # Ensure failed or malformed evaluations can safely receive output metadata.
-        if not isinstance(evaluation, dict):
-            evaluation = {}
         # Store scoring details so the UI and later workflow steps can explain the result.
         evaluation["criterion_scores"] = criterion_scores
         # Store the weights used to calculate the overall score.

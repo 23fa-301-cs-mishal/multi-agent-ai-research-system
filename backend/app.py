@@ -6,7 +6,6 @@ from enum import Enum
 import tempfile
 import threading
 import json
-import re
 import uuid
 import time
 from pathlib import Path
@@ -17,7 +16,10 @@ import jwt as pyjwt
 from fastapi import FastAPI, Request, UploadFile, File, Form, Body, Depends, Header, HTTPException
 from passlib.context import CryptContext
 load_dotenv(override=True)
-print(f"[ENV] key_prefix={os.getenv('OPENROUTER_API_KEY', '<missing>')[:12]}  cwd={os.getcwd()}")
+print(
+    f"[ENV] openrouter_key_configured={bool(os.getenv('OPENROUTER_API_KEY'))} "
+    f"cwd={os.getcwd()}"
+)
 os.environ["SSL_CERT_FILE"] = certifi.where()
 os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
 import uvicorn
@@ -30,8 +32,8 @@ import database.Database as database_ops
 from Tools.Rag import document_rag_service
 from Tools.user_memory import UserMemoryService
 from Tools.query_expansion import (
-    set_current_thread_id,
     reset_query_expansion_count,
+    set_current_thread_id,
 )
 app = FastAPI()
 templates = Jinja2Templates(directory="Templates")
@@ -39,7 +41,6 @@ Path("uploads").mkdir(exist_ok=True)
 Path("data").mkdir(exist_ok=True)
 database_ops.init_db()
 USER_MEMORY_SERVICE = UserMemoryService(database_ops)
-MARKER_REGEX = r"\n*<!--RETRIEVAL_JSON:[\s\S]*?-->\s*$"
 pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
 JWT_SECRET = os.getenv("JWT_SECRET") or secrets.token_urlsafe(48)
 JWT_ALG = "HS256"
@@ -72,24 +73,41 @@ def decode_access_token(token: str) -> dict | None:
 #     email: EmailStr
 #     password: str
 
-class AuthenticationService:
-    """Handle account verification, registration, and access tokens."""
+class BackendAuthService:
+    """Handle backend account verification, registration, and access tokens."""
 
-    def __init__(self, database_functions, password_context, token_factory, token_decoder):
-        self._database_functions = database_functions
-        self._password_context = password_context
-        self._token_factory = token_factory
-        self._token_decoder = token_decoder
+    def __init__(self, database, password_manager, create_token, read_token):
+        self.__database = database
+        self.__password_manager = password_manager
+        self.__create_token = create_token
+        self.__read_token = read_token
+
+    def __hash_password(self, password: str) -> str:
+        return self.__password_manager.hash(password)
+
+    def __verify_password(self, user, password: str) -> bool:
+        return self.__password_manager.verify(password, user.password_hash)
+
+    def serialize_user(self, user) -> dict:
+        return {
+            "id": user.id,
+            "email": user.email,
+            "name": user.name,
+            "created_at": (
+                user.created_at.isoformat()
+                if user.created_at is not None else None
+            ),
+        }
 
     def get_current_user(self, authorization: str | None = None):
         if not authorization or not authorization.lower().startswith("bearer "):
             raise HTTPException(401, "Missing bearer token.")
         token = authorization.split(" ", 1)[1].strip()
-        payload = self._token_decoder(token)
+        payload = self.__read_token(token)
         if not payload:
             raise HTTPException(401, "Invalid or expired token.")
         try:
-            user = self._database_functions.get_user_by_id(int(payload["sub"]))
+            user = self.__database.get_user_by_id(int(payload["sub"]))
         except (KeyError, ValueError, TypeError):
             raise HTTPException(401, "Invalid token subject.")
         if not user:
@@ -97,44 +115,42 @@ class AuthenticationService:
         return user
 
     def register_account(self, email: str, name: str | None, password: str):
-        if self._database_functions.get_user_by_email(email):
+        if self.__database.get_user_by_email(email):
             raise HTTPException(409, "An account with that email already exists.")
-        user = self._database_functions.create_user(
+        user = self.__database.create_user(
             email,
-            self._password_context.hash(password),
+            self.__hash_password(password),
             name,
         )
         if user is None:
             raise HTTPException(409, "An account with that email already exists.")
         try:
-            if self._database_functions.count_users() == 1:
-                count = self._database_functions.claim_orphaned_conversations(user.id)
+            if self.__database.count_users() == 1:
+                count = self.__database.claim_orphaned_conversations(user.id)
                 if count:
                     print(f"[AUTH] first user claimed {count} orphaned conv(s)")
         except Exception as exc:
             print(f"[AUTH] orphan claim skipped: {exc}")
         return {
-            "token": self._token_factory(user.id, user.email),  # type: ignore
-            "user": user.to_public_dict(),
+            "token": self.__create_token(user.id, user.email),  # type: ignore
+            "user": self.serialize_user(user),
         }
 
     def authenticate_credentials(self, email: str, password: str):
-        user = self._database_functions.get_user_by_email(email)
-        if not user or not self._password_context.verify(
-            password, user.get_password_hash()
-        ):
+        user = self.__database.get_user_by_email(email)
+        if not user or not self.__verify_password(user, password):
             raise HTTPException(401, "Invalid email or password.")
         return {
-            "token": self._token_factory(user.id, user.email),  # type: ignore
-            "user": user.to_public_dict(),
+            "token": self.__create_token(user.id, user.email),  # type: ignore
+            "user": self.serialize_user(user),
         }
 
 
-_AUTH_SERVICE = AuthenticationService(
-    database_functions=database_ops,
-    password_context=pwd_context,
-    token_factory=create_access_token,
-    token_decoder=decode_access_token,
+_AUTH_SERVICE = BackendAuthService(
+    database=database_ops,
+    password_manager=pwd_context,
+    create_token=create_access_token,
+    read_token=decode_access_token,
 )
 
 
@@ -155,7 +171,7 @@ async def login(email: str = Body(...), password: str = Body(...)):
     return _AUTH_SERVICE.authenticate_credentials(email, password)
 @app.get("/auth/me")
 async def me(user=Depends(get_current_user)):
-    return {"user": user.to_public_dict(),}
+    return {"user": _AUTH_SERVICE.serialize_user(user),}
 
 class RunType(str, Enum):
     CHAT = "chat"
@@ -163,128 +179,127 @@ class RunType(str, Enum):
 
 class Run:
     def __init__(self, request_id, thread_id, fingerprint, run_type: RunType):
-        self._request_id = request_id
-        self._thread_id = thread_id
-        self._fingerprint = fingerprint
-        self._run_type = run_type
-        self._events = []
-        self._done = False
-        self._condition = threading.Condition()
-        self._created_at = time.time()
+        self.__request_id = request_id
+        self.__thread_id = thread_id
+        self.__fingerprint = fingerprint
+        self.__run_type = run_type
+        self.__events = []
+        self.__done = False
+        self.__condition = threading.Condition()
+        self.__created_at = time.time()
 
     @property
     def request_id(self):
-        return self._request_id
+        return self.__request_id
 
     @property
     def thread_id(self):
-        return self._thread_id
+        return self.__thread_id
 
-    @property
-    def fingerprint(self):
-        return self._fingerprint
+    def matches_fingerprint(self, fingerprint) -> bool:
+        return self.__fingerprint == fingerprint
 
     @property
     def run_type(self):
-        return self._run_type
+        return self.__run_type
 
     @property
     def created_at(self):
-        return self._created_at
+        return self.__created_at
 
     @property
     def done(self):
-        with self._condition:
-            return self._done
+        with self.__condition:
+            return self.__done
 
     def publish(self, payload):
-        with self._condition:
-            self._events.append((len(self._events) + 1, payload))
-            self._condition.notify_all()
+        with self.__condition:
+            self.__events.append((len(self.__events) + 1, payload))
+            self.__condition.notify_all()
 
     def finish(self):
-        with self._condition:
-            self._done = True
-            self._condition.notify_all()
+        with self.__condition:
+            self.__done = True
+            self.__condition.notify_all()
 
     def events_after(self, last_id):
-        with self._condition:
+        with self.__condition:
             return [
-                (seq, payload) for seq, payload in self._events
+                (seq, payload) for seq, payload in self.__events
                 if seq > last_id
-            ], self._done
+            ], self.__done
 
     def wait_for_update(self, timeout=10):
-        with self._condition:
-            self._condition.wait(timeout=timeout)
+        with self.__condition:
+            self.__condition.wait(timeout=timeout)
 
     def has_events_after(self, last_id):
-        with self._condition:
-            return any(seq > last_id for seq, _ in self._events)
+        with self.__condition:
+            return any(seq > last_id for seq, _ in self.__events)
 
 class RunCoordinator:
     """Coordinate active conversations and reconnectable chat/resume runs."""
 
     def __init__(self):
-        self._active_threads = set()
-        self._active_lock = threading.Lock()
-        self._chat_runs = {}
-        self._chat_lock = threading.Lock()
-        self._resume_runs = {}
-        self._resume_lock = threading.Lock()
+        self.__active_threads = set()
+        self.__active_lock = threading.Lock()
+        self.__chat_runs = {}
+        self.__chat_lock = threading.Lock()
+        self.__resume_runs = {}
+        self.__resume_lock = threading.Lock()
 
     def mark_started(self, thread_id):
-        with self._active_lock:
-            self._active_threads.add(thread_id)
+        with self.__active_lock:
+            self.__active_threads.add(thread_id)
         print(f"[RUN] started  thread={thread_id}")
 
     def mark_finished(self, thread_id):
-        with self._active_lock:
-            self._active_threads.discard(thread_id)
+        with self.__active_lock:
+            self.__active_threads.discard(thread_id)
         print(f"[RUN] finished thread={thread_id}")
 
     def is_active(self, thread_id):
-        with self._active_lock:
-            return thread_id in self._active_threads
+        with self.__active_lock:
+            return thread_id in self.__active_threads
 
     def reserve_chat(self, request_id, thread_id, fingerprint):
-        with self._chat_lock:
-            run = self._chat_runs.get(request_id)
+        with self.__chat_lock:
+            run = self.__chat_runs.get(request_id)
             if run is not None:
-                if run.fingerprint != fingerprint:
+                if not run.matches_fingerprint(fingerprint):
                     return None, False, "request_id was already used for another request."
                 return run, False, None
-            with self._active_lock:
-                if thread_id in self._active_threads:
+            with self.__active_lock:
+                if thread_id in self.__active_threads:
                     return None, False, "A workflow is already running."
-                self._active_threads.add(thread_id)
+                self.__active_threads.add(thread_id)
             run = Run(request_id, thread_id, fingerprint, run_type=RunType.CHAT)
-            self._chat_runs[request_id] = run
+            self.__chat_runs[request_id] = run
             print(f"[RUN] started  thread={thread_id}")
             return run, True, None
 
     def reserve_resume(self, request_id, thread_id, fingerprint):
-        with self._resume_lock:
-            run = self._resume_runs.get(request_id)
+        with self.__resume_lock:
+            run = self.__resume_runs.get(request_id)
             if run is not None:
-                if run.fingerprint != fingerprint:
+                if not run.matches_fingerprint(fingerprint):
                     return None, False, "request_id was already used for another resume request."
                 return run, False, None
-            with self._active_lock:
-                if thread_id in self._active_threads:
+            with self.__active_lock:
+                if thread_id in self.__active_threads:
                     return None, False, "Already running."
-                self._active_threads.add(thread_id)
+                self.__active_threads.add(thread_id)
             run = Run(request_id, thread_id, fingerprint, run_type=RunType.RESUME)
-            self._resume_runs[request_id] = run
+            self.__resume_runs[request_id] = run
             return run, True, None
 
     def get_chat_run(self, request_id):
-        with self._chat_lock:
-            return self._chat_runs.get(request_id)
+        with self.__chat_lock:
+            return self.__chat_runs.get(request_id)
 
     def get_resume_run(self, request_id):
-        with self._resume_lock:
-            return self._resume_runs.get(request_id)
+        with self.__resume_lock:
+            return self.__resume_runs.get(request_id)
 
 
 _RUN_COORDINATOR = RunCoordinator()
@@ -444,11 +459,19 @@ def format_papers_as_text(papers):
         journal = md.get("journal", "")
         doi = md.get("doi", "")
         rel = md.get("relevance_score")
-        pdf = (
-            md.get("pdf_url")
-            or md.get("extraction_pdf_url")
-            or md.get("citation_pdf_url")
-        )
+        pdf_values = md.get("pdf_urls") or []
+        if isinstance(pdf_values, str):
+            pdf_values = [pdf_values]
+        pdfs = list(dict.fromkeys(
+            str(url).strip()
+            for url in [
+                *pdf_values,
+                md.get("pdf_url"),
+                md.get("extraction_pdf_url"),
+                md.get("citation_pdf_url"),
+            ]
+            if isinstance(url, str) and url.strip()
+        ))
         if isinstance(authors, list):
             authors = ", ".join(str(a) for a in authors if a)
         lines.append(f"**{num}. {title}**")
@@ -468,8 +491,8 @@ def format_papers_as_text(papers):
             lines.append("   " + " | ".join(parts))
         if doi:
             lines.append(f"   DOI: {doi}")
-        if pdf:
-            lines.append(f"   PDF: {pdf}")
+        for pdf_url in pdfs:
+            lines.append(f"   PDF: [Open PDF]({pdf_url})")
         lines.append("")
     lines.extend([
         "---",
@@ -833,46 +856,27 @@ async def conversations(user=Depends(get_current_user)):
 async def history(thread_id: str, user=Depends(get_current_user)):
     _require_thread(user, thread_id)
     msgs = database_ops.get_chat_history(thread_id, user.id)
+    saved_reports = database_ops.reports_for_thread(thread_id, user.id)
     return {
         "messages": [
-            {"role": m.role, "content": m.content}
+            {
+                "role": m.role,
+                "content": m.content,
+                "report_content": next(
+                    (
+                        report.report_content
+                        for report in saved_reports
+                        if m.role == "assistant"
+                        and str(m.content or "").startswith(
+                            report.report_content # type: ignore
+                        )
+                    ),
+                    None,
+                ),
+            }
             for m in msgs
         ]
     }
-@app.get("/documents/{thread_id}")
-async def list_documents(
-    thread_id: str,
-    model: str = "",
-    user=Depends(get_current_user),
-):
-    if not database_ops.thread_owned_by(thread_id, user.id):
-        return {"documents": []}
-    try:
-        agent = get_agent(model)
-        config = get_graph_config(thread_id)
-        snap = agent.get_state(config)
-        if snap is None:
-            return {"documents": []}
-        s = snap.values or {}
-        docs = (
-            s.get("processed_documents")
-            or s.get("uploaded_documents")
-            or []
-        )
-        return {
-            "documents": [
-                {
-                    "document_id": d.get("document_id"),
-                    "filename": d.get("filename"),
-                    "status": d.get("status", "processed"),
-                }
-                for d in docs
-                if isinstance(d, dict)
-            ]
-        }
-    except Exception as exc:
-        print(f"[DOCUMENTS] {exc}")
-        return {"documents": []}
 @app.post("/upload")
 async def upload_document(
     file: UploadFile = File(...),
@@ -899,15 +903,19 @@ async def upload_document(
         result = document_rag_service.add_document(
             file_path=file_path,
             thread_id=thread_id,
+            document_id=file_id,
         )
+        indexed_doc_id = (
+            result.get("document_id") if isinstance(result, dict) else None
+        ) or file_id
         chunks = result.get("chunks", 0) if isinstance(result, dict) else 0
-        print(f"[UPLOAD] indexed {chunks} chunks")
+        print(f"[UPLOAD] indexed {chunks} chunks (document_id={indexed_doc_id})")
         try:
             agent = get_agent(model)
             config = get_graph_config(thread_id)
             existing_docs = []
             try:
-                snap = agent.get_state(config)
+                snap = agent.get_state(config) # type: ignore
                 if snap and snap.values:
                     existing_docs = list(
                         snap.values.get("uploaded_documents") or []
@@ -915,21 +923,25 @@ async def upload_document(
             except Exception:
                 pass
             new_doc = {
-                "document_id": file_id,
+                "document_id": indexed_doc_id,
                 "filename": filename,
                 "file_path": file_path,
                 "file_type": suffix,
                 "thread_id": thread_id,
                 "status": "processed",
             }
+            updated_docs = [
+                doc for doc in existing_docs
+                if isinstance(doc, dict) and doc.get("document_id") != indexed_doc_id
+            ] + [new_doc]
             try:
                 agent.update_state(
-                    config,
-                    {"uploaded_documents": existing_docs + [new_doc]},
+                    config, # type: ignore
+                    {"uploaded_documents": updated_docs},
                 )
                 print(
                     f"[UPLOAD] state updated, "
-                    f"docs now={len(existing_docs) + 1}"
+                    f"docs now={len(updated_docs)}"
                 )
             except Exception as e:
                 print(f"[UPLOAD] state update failed: {e}")
@@ -953,80 +965,6 @@ async def upload_document(
             {"success": False, "message": str(e)},
             status_code=500,
         )
-@app.get("/reports")
-async def api_list_reports(
-    user=Depends(get_current_user),
-    approved_only: bool = False,
-    min_critic_score: float | None = None,
-    limit: int = 200,
-):
-    items = database_ops.list_reports(
-        user.id,
-        limit=limit,
-        approved_only=approved_only,
-        min_critic_score=min_critic_score,
-    )
-    return {
-        "reports": [
-            {
-                "id": r.id,
-                "thread_id": r.thread_id,
-                "report_format": r.report_format,
-                "critic_score": r.critic_score,
-                "report_approved": r.report_approved,
-                "revision_count": r.revision_count,
-                "quality_target_met": r.quality_target_met,
-                "created_at": r.created_at.isoformat() if r.created_at is not None else None,
-                "excerpt": (r.report_content or "")[:200],
-            }
-            for r in items
-        ]
-    }
-@app.get("/reports/by-thread/{thread_id}")
-async def api_reports_for_thread(
-    thread_id: str,
-    user=Depends(get_current_user),
-):
-    if not database_ops.thread_owned_by(thread_id, user.id):
-        raise HTTPException(404, "Thread not found.")
-    items = database_ops.reports_for_thread(thread_id, user.id)
-    return {
-        "reports": [
-            {
-                "id": r.id,
-                "critic_score": r.critic_score,
-                "report_approved": r.report_approved,
-                "revision_count": r.revision_count,
-                "created_at": r.created_at.isoformat() if r.created_at is not None else None,
-                "excerpt": (r.report_content or "")[:200],
-            }
-            for r in items
-        ]
-    }
-@app.get("/reports/{report_id}")
-async def api_get_report(
-    report_id: int,
-    user=Depends(get_current_user),
-):
-    r = database_ops.get_report(report_id, user.id)
-    if r is None:
-        raise HTTPException(404, "Report not found.")
-    return {
-        "report": {
-            "id": r.id,
-            "thread_id": r.thread_id,
-            "user_id": r.user_id,
-            "report_content": r.report_content,
-            "report_format": r.report_format,
-            "critic_score": r.critic_score,
-            "report_approved": r.report_approved,
-            "revision_count": r.revision_count,
-            "quality_target_met": r.quality_target_met,
-            "analytics": r.analytics,
-            "retrieval_details": r.retrieval_details,
-            "created_at": r.created_at.isoformat() if r.created_at is not None else None,
-        }
-    }
 @app.post("/chat/stream")
 async def chat_stream(
     request: Request,
@@ -1117,7 +1055,7 @@ async def chat_stream(
         def run_agent():
             try:
                 set_current_thread_id(thread_id)
-                reset_query_expansion_count()
+                reset_query_expansion_count(thread_id)
                 memory_save_result = USER_MEMORY_SERVICE.remember_explicit_facts(
                     user_id=user.id,
                     thread_id=thread_id,
@@ -1142,8 +1080,8 @@ async def chat_stream(
                     }
                 })
                 for chunk in agent.stream(
-                    inputs,
-                    config=config,
+                    inputs, # type: ignore
+                    config=config, # type: ignore
                     stream_mode="updates",
                 ):
                     if isinstance(chunk, dict):
@@ -1243,12 +1181,13 @@ async def chat_stream(
                 details = build_retrieval_details(result)
                 save_text = append_retrieval_marker(final_answer, details)
                 database_ops.save_chat_message(thread_id, "assistant", save_text, user.id)
+                saved_report = None
                 if is_report_result:
                     try:
                         safe_retrieval_details = (
                             make_json_safe(details) if details else None
                         )
-                        database_ops.save_report(
+                        saved_report = database_ops.save_report(
                             thread_id=thread_id,
                             user_id=user.id,
                             report_content=report_content, # type: ignore
@@ -1265,6 +1204,10 @@ async def chat_stream(
                         )
                     except Exception as exc:
                         print(f"[REPORT SAVE] failed: {exc}")
+                if saved_report is not None:
+                    run.publish({
+                        "report_content": saved_report.report_content
+                    })
                 run.publish({"token": final_answer})
                 if details is not None:
                     run.publish({
@@ -1284,7 +1227,7 @@ async def chat_stream(
                 mark_run_finished(thread_id)
                 clear_pause(thread_id)
                 try:
-                    reset_query_expansion_count()
+                    reset_query_expansion_count(thread_id)
                 except Exception:
                     pass
                 run.publish({"done": True})
@@ -1320,6 +1263,41 @@ async def reconnect_chat(
             "X-Accel-Buffering": "no",
         },
     )
+@app.get("/workflow-status/{thread_id}")
+async def workflow_status(
+    thread_id: str,
+    model: str = "",
+    user=Depends(get_current_user),
+):
+    if not database_ops.thread_owned_by(thread_id, user.id):
+        raise HTTPException(404, "Thread not found.")
+    try:
+        agent = get_agent(model)
+        config = get_graph_config(thread_id)
+        snap = await asyncio.to_thread(get_graph_snapshot, agent, config)
+        details = get_interrupt_details(snap) if snap else None
+        state = snap.values if snap else {}
+        status = str(state.get("workflow_status") or "")
+        if details is None and status == "awaiting_paper_selection":
+            details = {"type": "paper_selection"}
+        interrupt_type = details.get("type") if details else None
+        active = is_run_active(thread_id)
+        return {
+            "active": active,
+            "paused": not active and interrupt_type == "pause",
+            "awaiting_paper_selection": (
+                interrupt_type == "paper_selection"
+                or status == "awaiting_paper_selection"
+            ),
+        }
+    except Exception as exc:
+        print(f"[WORKFLOW STATUS] {exc}")
+        return JSONResponse(
+            {"error": "Could not read workflow status."},
+            status_code=500,
+        )
+
+
 @app.post("/pause")
 async def pause_workflow(
     request: Request,
@@ -1357,6 +1335,7 @@ async def pause_workflow(
     print(f"[PAUSE] requested for {thread_id}")
     return {"success": True, "message": "Pause requested."}
 def perform_resume(thread_id, model, resume_value, run, user_id):
+    set_current_thread_id(thread_id)
     print("\n================ /resume ================")
     print(f"[RESUME] thread={thread_id} model={model} user_id={user_id}")
     print(f"[RESUME] resume_value={resume_value!r}")
@@ -1419,7 +1398,7 @@ def perform_resume(thread_id, model, resume_value, run, user_id):
     })
     for chunk in agent.stream(
         Command(resume=resume_val),
-        config=config,
+        config=config, # type: ignore
         stream_mode="updates",
     ):
         if not isinstance(chunk, dict):
@@ -1453,7 +1432,7 @@ def perform_resume(thread_id, model, resume_value, run, user_id):
     dump_state_summary(result, tag=" post-resume")
     details2 = get_interrupt_details(snap2) if snap2 else None
     wf2 = str(result.get("workflow_status") or "")
-    if details2 is None and wf2 == "awaiting_paper_selection":
+    if wf2 == "awaiting_paper_selection":
         details2 = {
             "type": "paper_selection",
             "message": "Please tell me which papers you want to process.",
@@ -1501,9 +1480,10 @@ def perform_resume(thread_id, model, resume_value, run, user_id):
     rdetails = build_retrieval_details(result)
     save_text = append_retrieval_marker(final_text, rdetails)
     database_ops.save_chat_message(thread_id, "assistant", save_text, user_id)
+    saved_report = None
     if user_id is not None and is_report_result:
         try:
-            database_ops.save_report(
+            saved_report = database_ops.save_report(
                 thread_id=thread_id,
                 user_id=user_id,
                 report_content=report_content, # type: ignore
@@ -1523,6 +1503,8 @@ def perform_resume(thread_id, model, resume_value, run, user_id):
             )
         except Exception as exc:
             print(f"[REPORT SAVE] failed: {exc}")
+    if saved_report is not None:
+        run.publish({"report_content": saved_report.report_content})
     run.publish({"token": final_text})
     if rdetails is not None:
         run.publish({
@@ -1586,7 +1568,7 @@ async def resume(
                     mark_run_finished(thread_id)
                 clear_pause(thread_id)
                 try:
-                    reset_query_expansion_count()
+                    reset_query_expansion_count(thread_id)
                 except Exception:
                     pass
                 if not record.done:
@@ -1645,19 +1627,38 @@ async def export_report(
     if fmt not in ["md", "latex"]:
         return JSONResponse({"error": "Choose md or latex."}, status_code=400)
     try:
-        agent = get_agent(model)
-        config = get_graph_config(thread_id)
-        snap = await asyncio.to_thread(get_graph_snapshot, agent, config)
-        report = None
-        if snap is not None and snap.values:
-            report = (
-                snap.values.get("report_content")
-                or snap.values.get("report")
+        requested_report = data.get("report_content")
+        if requested_report is not None:
+            if not isinstance(requested_report, str) or not requested_report.strip():
+                return JSONResponse(
+                    {"error": "Invalid report content."},
+                    status_code=400,
+                )
+            saved_reports = database_ops.reports_for_thread(
+                thread_id, user.id
             )
-        if not isinstance(report, str) or not report.strip():
-            latest = database_ops.reports_for_thread(thread_id, user.id)
-            if latest:
-                report = latest[0].report_content
+            report_row = next(
+                (
+                    item for item in saved_reports
+                    if item.report_content == requested_report # type: ignore
+                ),
+                None,
+            )
+            report = report_row.report_content if report_row else None
+        else:
+            agent = get_agent(model)
+            config = get_graph_config(thread_id)
+            snap = await asyncio.to_thread(get_graph_snapshot, agent, config)
+            report = None
+            if snap is not None and snap.values:
+                report = (
+                    snap.values.get("report_content")
+                    or snap.values.get("report")
+                )
+            if not isinstance(report, str) or not report.strip():
+                latest = database_ops.reports_for_thread(thread_id, user.id)
+                if latest:
+                    report = latest[0].report_content
         if not isinstance(report, str) or not report.strip():
             return JSONResponse(
                 {"error": "No report available."},
@@ -1675,70 +1676,6 @@ async def export_report(
         )
     except Exception as e:
         print(f"[EXPORT-REPORT ERROR] {e}")
-        return JSONResponse({"error": str(e)}, status_code=500)
-@app.post("/export-conversation")
-async def export_conversation(
-    request: Request,
-    user=Depends(get_current_user),
-):
-    try:
-        data = await request.json()
-    except Exception:
-        return JSONResponse({"error": "Invalid JSON."}, status_code=400)
-    if not isinstance(data, dict):
-        return JSONResponse(
-            {"error": "JSON body must be an object."},
-            status_code=400,
-        )
-    thread_id = data.get("thread_id", "default")
-    fmt = data.get("file_format", "md").lower().strip()
-    if not database_ops.thread_owned_by(thread_id, user.id):
-        return JSONResponse({"error": "Thread not found."}, status_code=404)
-    if fmt not in ["md", "latex"]:
-        return JSONResponse({"error": "Choose md or latex."}, status_code=400)
-    try:
-        msgs = database_ops.get_chat_history(thread_id, user.id)
-        if not msgs:
-            return JSONResponse(
-                {"error": "No conversation found."},
-                status_code=404,
-            )
-        marker_re = re.compile(MARKER_REGEX)
-        if fmt == "md":
-            parts = ["# Conversation\n"]
-            for m in msgs:
-                role = m.role.capitalize()
-                content = marker_re.sub("", str(m.content or "")).strip()
-                parts.append(f"\n## {role}\n\n{content}\n")
-            content_out = "\n".join(parts)
-            ext = "md"
-        else:
-            parts = ["\\documentclass{article}", "\\begin{document}"]
-            for m in msgs:
-                role = m.role.capitalize()
-                content = marker_re.sub("", str(m.content or "")).strip()
-                content = (
-                    content.replace("&", "\\&")
-                    .replace("_", "\\_")
-                    .replace("#", "\\#")
-                    .replace("%", "\\%")
-                    .replace("$", "\\$")
-                )
-                parts.append(f"\\section*{{{role}}}\n{content}\n")
-            parts.append("\\end{document}")
-            content_out = "\n".join(parts)
-            ext = "tex"
-        fd, fp = tempfile.mkstemp(suffix=f".{ext}")
-        os.close(fd)
-        Path(fp).write_text(content_out, encoding="utf-8")
-        return FileResponse(
-            path=fp,
-            filename=f"conversation.{ext}",
-            media_type="text/plain",
-            background=BackgroundTask(os.remove, fp),
-        )
-    except Exception as e:
-        print(f"[EXPORT-CONV ERROR] {e}")
         return JSONResponse({"error": str(e)}, status_code=500)
 if __name__ == "__main__":
     host = os.getenv("APP_HOST", "127.0.0.1")

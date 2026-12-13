@@ -9,7 +9,7 @@ class _ToolStub:
         self.calls = []
         self.result = {}
 
-    def invoke(self, payload):
+    def invoke(self, payload, config=None):
         self.calls.append(payload)
         return self.result
 
@@ -24,10 +24,20 @@ for tool_name in (
     setattr(agent_tools_stub, tool_name, _ToolStub())
 
 academic_rag_stub = ModuleType("Tools.academic_rag")
-academic_rag_stub.CURRENT_RETRIEVAL_STATISTICS = {}
+
+
+class _AcademicRagServiceStub:
+    def __init__(self):
+        self.statistics = {}
+
+    def get_retrieval_statistics(self, thread_id):
+        return self.statistics.get(thread_id or "default", {})
+
+
+academic_rag_stub.academic_rag_service = _AcademicRagServiceStub()
 
 query_expansion_stub = ModuleType("Tools.query_expansion")
-query_expansion_stub.reset_query_expansion_count = lambda: None
+query_expansion_stub.reset_query_expansion_count = lambda *_args: None
 
 with patch.dict(
     sys.modules,
@@ -88,7 +98,7 @@ class RequestedPaperPreparationTests(unittest.TestCase):
             "ingested_paper_chunks": {},
         }
 
-        updates, error = retriever_module.prepare_requested_papers(state)
+        updates, error = retriever_module.RetrieverAgent(None, None).prepare_requested_papers(state)
 
         self.assertEqual(error, "")
         self.assertEqual(self.scrape_tool.calls, [{"papers": [self.candidate]}])
@@ -119,7 +129,7 @@ class RequestedPaperPreparationTests(unittest.TestCase):
             "ingested_paper_chunks": {"openalex:w123456": 4},
         }
 
-        updates, error = retriever_module.prepare_requested_papers(state)
+        updates, error = retriever_module.RetrieverAgent(None, None).prepare_requested_papers(state)
 
         self.assertEqual(error, "")
         self.assertEqual(self.scrape_tool.calls, [])
@@ -142,7 +152,7 @@ class RequestedPaperPreparationTests(unittest.TestCase):
             "processed_papers": [],
         }
 
-        updates, error = retriever_module.prepare_requested_papers(state)
+        updates, error = retriever_module.RetrieverAgent(None, None).prepare_requested_papers(state)
 
         self.assertEqual(updates, {})
         self.assertIn("can't make a reliable comparison", error)
@@ -184,7 +194,7 @@ class RequestedPaperPreparationTests(unittest.TestCase):
             "thread_id": "thread-1",
             "output_mode": "answer",
         }
-        academic_rag_stub.CURRENT_RETRIEVAL_STATISTICS = {
+        academic_rag_stub.academic_rag_service.statistics = {
             "thread-1": {
                 "query": query,
                 "chunks": [{
@@ -201,7 +211,10 @@ class RequestedPaperPreparationTests(unittest.TestCase):
             }
         }
         self.addCleanup(
-            setattr, academic_rag_stub, "CURRENT_RETRIEVAL_STATISTICS", {}
+            setattr,
+            academic_rag_stub.academic_rag_service,
+            "statistics",
+            {},
         )
         with (
             patch.object(
@@ -217,6 +230,10 @@ class RequestedPaperPreparationTests(unittest.TestCase):
             result = agent(state)
 
         self.assertEqual(result["workflow_status"], "retrieval_complete")
+        self.assertEqual(
+            query_expansion_tool.calls[0]["selected_paper_titles"],
+            ["Unprocessed candidate paper"],
+        )
         self.assertEqual(
             retrieval_tool.calls[0]["selected_urls"],
             ["https://example.test/paper.pdf"],

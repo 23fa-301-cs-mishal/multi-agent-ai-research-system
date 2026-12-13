@@ -11,6 +11,7 @@ from Tools.Rag import document_rag_service
 from Tools.query_expansion import get_current_thread_id
 
 from Tools.academic_rag import academic_rag_service
+from Agent.node import PauseController
 
 load_dotenv(override=True)
 
@@ -34,14 +35,20 @@ def openALex_search(topic: str, limit: int = 10):
 
 @tool
 def search_uploaded_documents(
-    query: str, document_ids: list[str] | None = None
+    query: str,
+    document_ids: list[str] | None = None,
+    thread_id: str | None = None,
 ) -> str:
     """Search uploaded documents. Optionally restrict to document IDs."""
-    thread_id = get_current_thread_id()
+    resolved_thread_id = str(thread_id or get_current_thread_id() or "default")
     if document_ids is None:
-        return document_rag_service.retrieve(query=query, thread_id=thread_id)
-    return document_rag_service.retrieve(
-        query=query, thread_id=thread_id, document_ids=document_ids
+        return document_rag_service.retrieve_from_rag(
+            query=query, thread_id=resolved_thread_id
+        )
+    return document_rag_service.retrieve_from_rag(
+        query=query,
+        thread_id=resolved_thread_id,
+        document_ids=document_ids,
     )
 
 
@@ -61,6 +68,7 @@ def scrape_selected_papers(papers: list[dict]) -> dict:
     failed_papers = []
 
     for paper in papers:
+        PauseController.pause_checkpoint()
         paper_metadata = paper.get("metadata") or paper
         title = paper_metadata.get("title", "Unknown paper")
         pdf_urls = paper_metadata.get("pdf_urls") or []
@@ -92,8 +100,11 @@ def scrape_selected_papers(papers: list[dict]) -> dict:
         errors = []
 
         for url in pdf_urls:
+            PauseController.pause_checkpoint()
             try:
-                result = download_and_extract_pdf(url)
+                result = PauseController.run_cached_operation(
+                    lambda current_url=url: download_and_extract_pdf(current_url)
+                )
                 if not result:
                     errors.append(f"{url}: No readable text extracted.")
                     continue
@@ -161,13 +172,13 @@ def ingest_academic_papers(scraped_papers: list[dict]) -> dict:
             "chunks_inserted": 0, "paper_chunk_counts": {},
             "error": "No successfully scraped papers were provided.",
         }
-    return academic_rag_service.add_papers(scraped_papers)
+    return academic_rag_service.add_academic_papers_to_rag(scraped_papers)
 
 
 @tool
 def academic_research_rag(query: str, thread_id: str = "") -> str:
     """Retrieve relevant research from Academic ChromaDB."""
-    return academic_rag_service.retrieve(
+    return academic_rag_service.retrieve_from_academic_rag(
         query=query, thread_id=thread_id, k=15, candidate_k=70
     )
 
@@ -175,9 +186,9 @@ def academic_research_rag(query: str, thread_id: str = "") -> str:
 @tool
 def academic_rag_statistics(thread_id: str = "") -> str:
     """Return Academic ChromaDB retrieval statistics."""
-    return str(academic_rag_service.get_statistics(thread_id=thread_id))
-
-
+    return str(
+        academic_rag_service.get_academic_rag_statistics(thread_id=thread_id)
+    )
 def format_ieee_author(author):
     if isinstance(author, dict):
         author = (

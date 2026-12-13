@@ -15,42 +15,42 @@ class AuthExpired(Exception):
 
 class ResearchlyClient:
     def __init__(self, base_url="http://127.0.0.1:8000", token=None):
-        self._base_url = base_url.rstrip("/")
-        self._token = token
-        self._max_retries = 8
-        self._retry_delays = (1, 2, 3, 4, 5, 5, 5, 5)
+        self.__base_url = base_url.rstrip("/")
+        self.__token = token
+        self.__max_retries = 8
+        self.__retry_delays = (1, 2, 3, 4, 5, 5, 5, 5)
 
     @property
     def base_url(self):
-        return self._base_url
+        return self.__base_url
 
     @property
-    def token(self):
-        return self._token
+    def has_token(self) -> bool:
+        return bool(self.__token)
 
     @property
     def max_retries(self):
-        return self._max_retries
+        return self.__max_retries
 
     @property
     def retry_delays(self):
-        return self._retry_delays
+        return self.__retry_delays
 
     # ── auth helpers ──────────────────────────────────────────
-    def _headers(self):
-        if self._token:
-            return {"Authorization": f"Bearer {self._token}"}
+    def __headers(self):
+        if self.__token:
+            return {"Authorization": f"Bearer {self.__token}"}
         return {}
 
     def set_token(self, token):
-        self._token = token
+        self.__token = token
 
     @staticmethod
-    def _is_unauthorized(r):
+    def __is_unauthorized(r):
         return r.status_code == 401
 
     @staticmethod
-    def _error_body(r):
+    def __error_body(r):
         try:
             body = r.json()
         except Exception:
@@ -67,7 +67,7 @@ class ResearchlyClient:
                 timeout=15,
             )
             if r.status_code >= 400:
-                return self._error_body(r)
+                return self.__error_body(r)
             return r.json()
         except Exception as e:
             return {"error": str(e)}
@@ -80,7 +80,7 @@ class ResearchlyClient:
                 timeout=15,
             )
             if r.status_code >= 400:
-                return self._error_body(r)
+                return self.__error_body(r)
             return r.json()
         except Exception as e:
             return {"error": str(e)}
@@ -88,80 +88,24 @@ class ResearchlyClient:
     def me(self):
         r = requests.get(
             f"{self.base_url}/auth/me",
-            headers=self._headers(),
+            headers=self.__headers(),
             timeout=15,
         )
-        if self._is_unauthorized(r):
+        if self.__is_unauthorized(r):
             raise AuthExpired("Token expired or invalid")
         r.raise_for_status()
         return r.json()
 
     # ── report methods ────────────────────────────────────────
-    def list_reports(self, approved_only=False, min_critic_score=None, limit=200):
-        try:
-            params = {"limit": limit}
-            if approved_only:
-                params["approved_only"] = "true" # type: ignore
-            if min_critic_score is not None:
-                params["min_critic_score"] = min_critic_score
-            r = requests.get(
-                f"{self.base_url}/reports",
-                params=params,
-                headers=self._headers(),
-                timeout=15,
-            )
-            if self._is_unauthorized(r):
-                raise AuthExpired("Token expired or invalid")
-            r.raise_for_status()
-            return r.json().get("reports", [])
-        except AuthExpired:
-            raise
-        except Exception:
-            return []
-
-    def get_report(self, report_id):
-        try:
-            r = requests.get(
-                f"{self.base_url}/reports/{report_id}",
-                headers=self._headers(),
-                timeout=15,
-            )
-            if self._is_unauthorized(r):
-                raise AuthExpired("Token expired or invalid")
-            if not r.ok:
-                return None
-            return r.json().get("report")
-        except AuthExpired:
-            raise
-        except Exception:
-            return None
-
-    def reports_for_thread(self, thread_id):
-        try:
-            r = requests.get(
-                f"{self.base_url}/reports/by-thread/{thread_id}",
-                headers=self._headers(),
-                timeout=15,
-            )
-            if self._is_unauthorized(r):
-                raise AuthExpired("Token expired or invalid")
-            if not r.ok:
-                return []
-            return r.json().get("reports", [])
-        except AuthExpired:
-            raise
-        except Exception:
-            return []
-
     # ── existing methods (with headers + 401 → AuthExpired) ──
     def list_conversations(self):
         try:
             r = requests.get(
                 f"{self.base_url}/conversations",
-                headers=self._headers(),
+                headers=self.__headers(),
                 timeout=15,
             )
-            if self._is_unauthorized(r):
+            if self.__is_unauthorized(r):
                 raise AuthExpired("Token expired or invalid")
             r.raise_for_status()
             return r.json().get("conversations", [])
@@ -174,30 +118,13 @@ class ResearchlyClient:
         try:
             r = requests.get(
                 f"{self.base_url}/history/{thread_id}",
-                headers=self._headers(),
+                headers=self.__headers(),
                 timeout=15,
             )
-            if self._is_unauthorized(r):
+            if self.__is_unauthorized(r):
                 raise AuthExpired("Token expired or invalid")
             r.raise_for_status()
             return r.json().get("messages", [])
-        except AuthExpired:
-            raise
-        except Exception:
-            return []
-
-    def list_documents(self, thread_id, model):
-        try:
-            r = requests.get(
-                f"{self.base_url}/documents/{thread_id}",
-                params={"model": model},
-                headers=self._headers(),
-                timeout=15,
-            )
-            if self._is_unauthorized(r):
-                raise AuthExpired("Token expired or invalid")
-            r.raise_for_status()
-            return r.json().get("documents", [])
         except AuthExpired:
             raise
         except Exception:
@@ -209,10 +136,10 @@ class ResearchlyClient:
                 f"{self.base_url}/upload",
                 files={"file": (filename, data)},
                 data={"thread_id": thread_id, "model": model},
-                headers=self._headers(),
+                headers=self.__headers(),
                 timeout=120,
             )
-            if self._is_unauthorized(r):
+            if self.__is_unauthorized(r):
                 raise AuthExpired("Token expired or invalid")
             return r.json()
         except AuthExpired:
@@ -221,7 +148,7 @@ class ResearchlyClient:
             return {"success": False, "message": str(e)}
 
     @staticmethod
-    def _read_sse(response, last_event_id):
+    def __read_sse(response, last_event_id):
         buffer = ""
         for chunk in response.iter_content(chunk_size=1024):
             if not chunk:
@@ -272,7 +199,7 @@ class ResearchlyClient:
                     response = requests.get(
                         f"{self.base_url}/chat/reconnect/{request_id}",
                         params={"after": last_event_id},
-                        headers=self._headers(),
+                        headers=self.__headers(),
                         stream=True,
                         timeout=(15, 45),
                     )
@@ -280,7 +207,7 @@ class ResearchlyClient:
                     response = requests.post(
                         f"{self.base_url}/chat/stream",
                         json=payload,
-                        headers=self._headers(),
+                        headers=self.__headers(),
                         stream=True,
                         timeout=(15, 45),
                     )
@@ -297,7 +224,7 @@ class ResearchlyClient:
                         return
                     r.raise_for_status()
                     reconnect = True
-                    for event, last_event_id in self._read_sse(r, last_event_id):
+                    for event, last_event_id in self.__read_sse(r, last_event_id):
                         retry_count = 0
                         yield event
                         if event.get("done") is True:
@@ -333,7 +260,7 @@ class ResearchlyClient:
                     response = requests.get(
                         f"{self.base_url}/resume/reconnect/{request_id}",
                         params={"after": last_event_id},
-                        headers=self._headers(),
+                        headers=self.__headers(),
                         stream=True,
                         timeout=(15, 45),
                     )
@@ -341,7 +268,7 @@ class ResearchlyClient:
                     response = requests.post(
                         f"{self.base_url}/resume",
                         json=payload,
-                        headers=self._headers(),
+                        headers=self.__headers(),
                         stream=True,
                         timeout=(15, 45),
                     )
@@ -358,7 +285,7 @@ class ResearchlyClient:
                         return
                     r.raise_for_status()
                     reconnect = True
-                    for event, last_event_id in self._read_sse(r, last_event_id):
+                    for event, last_event_id in self.__read_sse(r, last_event_id):
                         retry_count = 0
                         yield event
                         if event.get("done") is True:
@@ -391,17 +318,17 @@ class ResearchlyClient:
                 r = requests.post(
                     f"{self.base_url}/resume",
                     json=payload,
-                    headers=self._headers(),
+                    headers=self.__headers(),
                     timeout=(15, 600),
                 )
-                if self._is_unauthorized(r):
+                if self.__is_unauthorized(r):
                     raise AuthExpired("Token expired or invalid")
                 if r.status_code == 409:
                     return r.json()
                 r.raise_for_status()
                 if "text/event-stream" in (r.headers.get("Content-Type", "")):
                     merged = {}
-                    for event, _ in self._read_sse(r, 0):
+                    for event, _ in self.__read_sse(r, 0):
                         if event.get("token") is not None:
                             merged["answer"] = merged.get("answer", "") + event["token"]
                         if event.get("retrieval_details"):
@@ -431,15 +358,32 @@ class ResearchlyClient:
                 return {"error": str(e)}
         return {"error": f"Could not confirm the resume response. Last connection error: {last_error}"}
 
+    def workflow_status(self, thread_id, model):
+        try:
+            r = requests.get(
+                f"{self.base_url}/workflow-status/{thread_id}",
+                params={"model": model},
+                headers=self.__headers(),
+                timeout=15,
+            )
+            if self.__is_unauthorized(r):
+                raise AuthExpired("Token expired or invalid")
+            r.raise_for_status()
+            return r.json()
+        except AuthExpired:
+            raise
+        except Exception as e:
+            return {"error": str(e)}
+
     def pause(self, thread_id):
         try:
             r = requests.post(
                 f"{self.base_url}/pause",
                 json={"thread_id": thread_id},
-                headers=self._headers(),
+                headers=self.__headers(),
                 timeout=15,
             )
-            if self._is_unauthorized(r):
+            if self.__is_unauthorized(r):
                 raise AuthExpired("Token expired or invalid")
             return r.json()
         except AuthExpired:
@@ -447,34 +391,24 @@ class ResearchlyClient:
         except Exception as e:
             return {"success": False, "message": str(e)}
 
-    def export_conversation(self, thread_id, model, file_format):
+    def export_report(
+        self, thread_id, model, file_format, report_content=None
+    ):
         try:
-            r = requests.post(
-                f"{self.base_url}/export-conversation",
-                json={"thread_id": thread_id, "file_format": file_format, "model": model},
-                headers=self._headers(),
-                timeout=60,
-            )
-            if self._is_unauthorized(r):
-                raise AuthExpired("Token expired or invalid")
-            if not r.ok:
-                return None
-            ext = "md" if file_format == "md" else "tex"
-            return r.content, f"conversation.{ext}"
-        except AuthExpired:
-            raise
-        except Exception:
-            return None
-
-    def export_report(self, thread_id, model, file_format):
-        try:
+            payload = {
+                "thread_id": thread_id,
+                "file_format": file_format,
+                "model": model,
+            }
+            if report_content is not None:
+                payload["report_content"] = report_content
             r = requests.post(
                 f"{self.base_url}/export-report",
-                json={"thread_id": thread_id, "file_format": file_format, "model": model},
-                headers=self._headers(),
+                json=payload,
+                headers=self.__headers(),
                 timeout=60,
             )
-            if self._is_unauthorized(r):
+            if self.__is_unauthorized(r):
                 raise AuthExpired("Token expired or invalid")
             if not r.ok:
                 return None

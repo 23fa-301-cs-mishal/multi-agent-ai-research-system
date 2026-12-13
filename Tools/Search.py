@@ -6,6 +6,7 @@ import requests
 from datetime import date
 from urllib.parse import urlsplit
 from dotenv import load_dotenv
+from Agent.node import PauseController
 
 
 # load environment variables from a .env file  Then os.getenv("KEY_name") returns key
@@ -29,17 +30,29 @@ HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
+def _pause_aware_sleep(seconds):
+    """Wait in short intervals so a workflow pause is observed promptly."""
+    deadline = time.monotonic() + max(0, seconds)
+    while True:
+        PauseController.pause_checkpoint()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.2, remaining))
+
+
 #open ALex with rate limit handling
 #-------------------------------------------------------
 def fetch_openalex(params, max_retries=5):
     for attempt in range(max_retries):
+        PauseController.pause_checkpoint()
         try:
             # timeout=50 stops will stop program waiting foreve without timeout a dead server freezes the whole script and we get an error after 50 seconds and move on.
             response = requests.get(
                 OPENALEX_URL,
                 params=params,
                 headers=HEADERS,
-                timeout=50
+                timeout=(5, 5)
             )
             # if you get 429 means too many requests
             if response.status_code == 429:
@@ -54,7 +67,7 @@ def fetch_openalex(params, max_retries=5):
                     f"OpenAlex rate limit reached. "
                     f"Waiting {wait_time} seconds..."
                 )
-                time.sleep(wait_time)
+                _pause_aware_sleep(wait_time)
                 continue
             # means if issue from sever
             if response.status_code in (500, 502, 503, 504):
@@ -66,11 +79,14 @@ def fetch_openalex(params, max_retries=5):
                     f"({response.status_code}). "
                     f"Retrying in {wait_time} seconds..."
                 )
-                time.sleep(wait_time)
+                _pause_aware_sleep(wait_time)
                 continue
              # Any other bad status e.g 404 will stop here.   
             response.raise_for_status()
-            return response.json()
+            PauseController.pause_checkpoint()
+            payload = response.json()
+            PauseController.pause_checkpoint()
+            return payload
         except requests.exceptions.Timeout:
             print("OpenAlex request timed out.")
         except requests.exceptions.ConnectionError:
@@ -80,7 +96,7 @@ def fetch_openalex(params, max_retries=5):
             raise
         # Wait before the next try.   
         if attempt < max_retries - 1:
-            time.sleep(min(2 ** (attempt + 1), 60))
+            _pause_aware_sleep(min(2 ** (attempt + 1), 60))
     raise RuntimeError(
         "OpenAlex request failed after multiple retries. "
         "Check your API key and available API budget."
@@ -98,6 +114,7 @@ def get_direct_pdf_urls(paper):
         return pdf_urls
     # else go through each location in locations list  one by one
     for location in locations:
+        PauseController.pause_checkpoint()
          # each location must be a dict if it is none or a string we skip it
         # paper = {
         #     "locations": [
@@ -137,11 +154,12 @@ def check_pdf_url(pdf_url):
     Does not download the complete PDF or extract text.
     """
     try:
+        PauseController.pause_checkpoint()
         # stream means we dont download the full file only read the start
         with requests.get(
             pdf_url,
             headers=HEADERS,
-            timeout=(15, 30),# means 15s to connect and 30s to read
+            timeout=(5, 5),# short read timeout allows pause checks between network waits
             stream=True,
             allow_redirects=True # means if a link moves to another link folow it 
         ) as response:  
@@ -160,10 +178,12 @@ def check_pdf_url(pdf_url):
                       # the size is not a number so we just skip
                     pass
             # read only the beginning of the response. here be means empty bytes if nothing comes
+            PauseController.pause_checkpoint()
             first_chunk = next(
                 response.iter_content(chunk_size=1024),
                 b""
             )
+            PauseController.pause_checkpoint()
             # verify actual pdf signature lstrip removes spaces at the start and startswith checks if its starts with %PDF-
             if not first_chunk.lstrip().startswith(b"%PDF-"):
                 print("Rejected: URL did not return a valid PDF.")
@@ -325,6 +345,7 @@ def search_research_papers(topic, limit=10):
     print(f"\nSemantic candidates retrieved: {len(results)}")
     # 2. Process candidates until requested limit is reached.
     for paper in results:
+        PauseController.pause_checkpoint()
         #checks if we already have enough papeprs then we stop
         if len(papers) >= limit:
             break
@@ -371,6 +392,7 @@ def search_research_papers(topic, limit=10):
         verified_pdf_url = None
         # Try every available URL in the list until one passes verification.
         for pdf_url in pdf_urls:
+            PauseController.pause_checkpoint()
             checked_count += 1
             if check_pdf_url(pdf_url):
                 verified_pdf_url = pdf_url
@@ -440,6 +462,7 @@ if __name__ == "__main__":
     )
 
     for index, result in enumerate(results, start=1):
+        PauseController.pause_checkpoint()
 
         metadata = result["metadata"]
 

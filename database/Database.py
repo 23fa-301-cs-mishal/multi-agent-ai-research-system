@@ -27,32 +27,9 @@ class User(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     email = Column(String, unique=True, index=True, nullable=False)
-    _password_hash = Column("password_hash", String, nullable=False)
+    password_hash = Column("password_hash", String, nullable=False)
     name = Column(String, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
-
-    def set_password_hash(self, hashed_password: str) -> None:
-        """Store a previously hashed password."""
-        if not isinstance(hashed_password, str) or not hashed_password.strip():
-            raise ValueError("A password hash is required.")
-        self._password_hash = hashed_password
-
-    def get_password_hash(self) -> str:
-        """Return the stored password hash for authentication checks."""
-        return self._password_hash  # type: ignore[reportReturnType]
-
-    def to_public_dict(self) -> dict:
-        """Return account fields that are safe to expose through the API."""
-        return {
-            "id": self.id,
-            "email": self.email,
-            "name": self.name,
-            "created_at": (
-                self.created_at.isoformat()
-                if self.created_at is not None
-                else None
-            ),
-        }
 
 class Conversation(Base):
     __tablename__ = "conversations"
@@ -146,7 +123,7 @@ def create_user(email: str,
 
         user = User(
             email=email,
-            _password_hash=hashed_password,
+            password_hash=hashed_password,
             name=(name or "").strip() or None,
             created_at=datetime.utcnow()
         )
@@ -651,59 +628,6 @@ def save_report(thread_id: str,
         db.refresh(row)
 
         return row
-
-    finally:
-        db.close()
-
-
-def list_reports(user_id: int,
-    limit: int = 200,
-    approved_only: bool = False,
-    min_critic_score: Optional[float] = None,
-):
-
-    if user_id is None:
-        return []
-
-    db = SessionLocal()
-
-    try:
-        q = db.query(Report).filter(Report.user_id == user_id)
-
-        if approved_only:
-            q = q.filter(Report.report_approved.is_(True))
-
-        if min_critic_score is not None:
-            q = q.filter(Report.critic_score >= min_critic_score)
-
-        return (
-            q.order_by(Report.created_at.desc())
-            .limit(max(1, min(limit, 1000)))
-            .all()
-        )
-
-    finally:
-        db.close()
-
-
-def get_report(report_id: int,
-    user_id: int
-) -> Optional[Report]:
-
-    if user_id is None:
-        return None
-
-    db = SessionLocal()
-
-    try:
-        return (
-            db.query(Report)
-            .filter(
-                Report.id == report_id,
-                Report.user_id == user_id,
-            )
-            .first()
-        )
 
     finally:
         db.close()

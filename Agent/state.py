@@ -89,7 +89,10 @@ class ResearchState(MessagesState, total=False):
     next_agent: str
     workflow_status: str
     output_mode: str
+    report_paper_scope: str
+    report_selected_papers: list[ResearchPaper]
     related_to_previous_research: bool
+    reuse_prior_papers: bool
 
     # Keep evidence separate from the final answer.
     combined_evidence_context: str
